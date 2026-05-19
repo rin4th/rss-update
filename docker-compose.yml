@@ -1,0 +1,14 @@
+services:
+  rss-bot:
+    build: .
+    container_name: rss-feed-monitor
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /app/data/rss_bot.db
+    volumes:
+      - rss-data:/app/data
+
+volumes:
+  rss-data:
