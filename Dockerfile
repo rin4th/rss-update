@@ -23,7 +23,7 @@ WORKDIR /app
 
 COPY --from=builder /install /usr/local
 
-COPY database.py rss_monitor.py telegram_bot.py main.py ./
+COPY database.py rss_monitor.py digest.py telegram_bot.py main.py ./
 
 RUN mkdir -p /app/data && chown -R app:app /app
 

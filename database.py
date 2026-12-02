@@ -4,7 +4,7 @@ import logging
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Iterator, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +24,22 @@ CREATE TABLE IF NOT EXISTS articles (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     feed_id INTEGER NOT NULL,
     article_id TEXT NOT NULL,
+    title TEXT,
+    link TEXT,
+    summary TEXT,
+    published TEXT,
+    notified INTEGER DEFAULT 0,
+    notified_at TIMESTAMP,
     processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (feed_id) REFERENCES feeds(id) ON DELETE CASCADE,
     UNIQUE(feed_id, article_id)
+);
+"""
+
+SCHEMA_META = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
 );
 """
 
@@ -35,9 +48,25 @@ CREATE INDEX IF NOT EXISTS idx_articles_feed_article
 ON articles(feed_id, article_id);
 """
 
+INDEX_PENDING = """
+CREATE INDEX IF NOT EXISTS idx_articles_pending
+ON articles(notified);
+"""
+
+# Columns added after the first release. Existing databases are migrated in
+# place by _ensure_columns().
+_ARTICLE_COLUMNS = (
+    ("title", "TEXT"),
+    ("link", "TEXT"),
+    ("summary", "TEXT"),
+    ("published", "TEXT"),
+    ("notified", "INTEGER DEFAULT 0"),
+    ("notified_at", "TIMESTAMP"),
+)
+
 
 class Database:
-    """SQLite wrapper for managing feeds and processed articles."""
+    """SQLite wrapper for managing feeds, articles and scheduler state."""
 
     def __init__(self, db_path: str) -> None:
         """Initialize the database and ensure the schema exists.
@@ -69,8 +98,33 @@ class Database:
         with self._connect() as conn:
             conn.execute(SCHEMA_FEEDS)
             conn.execute(SCHEMA_ARTICLES)
+            conn.execute(SCHEMA_META)
             conn.execute(INDEX_ARTICLES)
+            self._ensure_columns(conn)
+            conn.execute(INDEX_PENDING)
         logger.info("Database schema initialized at %s", self.db_path)
+
+    @staticmethod
+    def _ensure_columns(conn: sqlite3.Connection) -> None:
+        """Add columns introduced after the first release.
+
+        Rows that predate the digest feature were already delivered as
+        individual messages, so they are marked as notified instead of being
+        replayed in the first digest.
+        """
+        existing = {
+            row["name"] for row in conn.execute("PRAGMA table_info(articles)")
+        }
+        added_notified = False
+        for name, ddl in _ARTICLE_COLUMNS:
+            if name in existing:
+                continue
+            conn.execute(f"ALTER TABLE articles ADD COLUMN {name} {ddl}")
+            if name == "notified":
+                added_notified = True
+        if added_notified:
+            conn.execute("UPDATE articles SET notified = 1")
+            logger.info("Migrated articles table: legacy rows marked as notified")
 
     def add_feed(self, url: str, title: Optional[str]) -> Optional[int]:
         """Insert a new feed and return its id, or None if it already exists.
@@ -144,22 +198,115 @@ class Database:
             ).fetchone()
             return row is not None
 
-    def mark_article_processed(self, feed_id: int, article_id: str) -> bool:
-        """Insert an article record, ignoring duplicates.
+    def save_article(
+        self,
+        feed_id: int,
+        article_id: str,
+        title: str,
+        link: str,
+        summary: str,
+        published: str,
+    ) -> Optional[int]:
+        """Store a newly collected article, pending inclusion in a digest.
 
         Args:
             feed_id: Owning feed id.
             article_id: Article guid or link.
+            title: Article title.
+            link: Article URL.
+            summary: Plain-text summary, already stripped of markup.
+            published: Human-readable publication date.
 
         Returns:
-            True if the row was inserted, False if it was already present.
+            The new row id, or None if the article was already present.
         """
         try:
             with self._connect() as conn:
-                conn.execute(
-                    "INSERT INTO articles (feed_id, article_id) VALUES (?, ?)",
-                    (feed_id, article_id),
+                cursor = conn.execute(
+                    """
+                    INSERT INTO articles
+                        (feed_id, article_id, title, link, summary, published)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (feed_id, article_id, title, link, summary, published),
                 )
-                return True
+                row_id = cursor.lastrowid
+                return int(row_id) if row_id is not None else None
         except sqlite3.IntegrityError:
-            return False
+            return None
+
+    def get_pending_articles(self) -> list[sqlite3.Row]:
+        """Return every article that has not been sent in a digest yet.
+
+        Returns:
+            Rows joined with their feed, ordered by feed then collection order.
+        """
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                SELECT a.id, a.feed_id, a.article_id, a.title, a.link,
+                       a.summary, a.published, a.processed_at,
+                       f.title AS feed_title, f.url AS feed_url
+                FROM articles AS a
+                JOIN feeds AS f ON f.id = a.feed_id
+                WHERE a.notified = 0
+                ORDER BY a.feed_id, a.id
+                """
+            ).fetchall()
+
+    def count_pending(self) -> int:
+        """Return the number of articles waiting to be sent."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM articles WHERE notified = 0"
+            ).fetchone()
+            return int(row["n"])
+
+    def count_articles(self, feed_id: int) -> int:
+        """Return how many articles have ever been recorded for a feed."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM articles WHERE feed_id = ?",
+                (feed_id,),
+            ).fetchone()
+            return int(row["n"])
+
+    def mark_notified(self, article_ids: Sequence[int]) -> None:
+        """Flag articles as delivered so they are not sent again.
+
+        Args:
+            article_ids: Primary keys from the articles table.
+        """
+        if not article_ids:
+            return
+        with self._connect() as conn:
+            for start in range(0, len(article_ids), 500):
+                chunk = list(article_ids[start : start + 500])
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"""
+                    UPDATE articles
+                    SET notified = 1, notified_at = CURRENT_TIMESTAMP
+                    WHERE id IN ({placeholders})
+                    """,
+                    chunk,
+                )
+
+    def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        """Read a value from the key/value state table."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (key,)
+            ).fetchone()
+            return row["value"] if row is not None else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        """Write a value to the key/value state table."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )

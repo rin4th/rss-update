@@ -1,4 +1,4 @@
-"""Telegram bot command handlers and notification sending."""
+"""Telegram bot command handlers and digest delivery."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import logging
 from functools import wraps
 from typing import Awaitable, Callable
 
-from telegram import Update
+from telegram import LinkPreviewOptions, Update
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
@@ -17,14 +17,14 @@ from telegram.ext import (
 )
 
 from database import Database
-from rss_monitor import Article, get_feed_title, parse_feed
+from rss_monitor import get_feed_title, parse_feed
 
 logger = logging.getLogger(__name__)
 
 
 WELCOME_MESSAGE = (
     "Welcome to the RSS Feed Monitor bot.\n\n"
-    "I poll your RSS feeds and notify you about new articles.\n\n"
+    "I collect your RSS feeds and send you one digest per day.\n\n"
     "Use /help to see available commands."
 )
 
@@ -34,7 +34,9 @@ HELP_MESSAGE = (
     "/help - Show this help text\n"
     "/add_feed <RSS_URL> - Add a new RSS feed\n"
     "/list_feeds - List monitored feeds\n"
-    "/remove_feed <FEED_ID> - Remove a feed by id"
+    "/remove_feed <FEED_ID> - Remove a feed by id\n"
+    "/digest_now - Send today's digest immediately\n"
+    "/status - Show pending items and the next digest time"
 )
 
 
@@ -113,7 +115,8 @@ async def cmd_add_feed(
         return
 
     await message.reply_text(
-        f"Added feed #{feed_id}: {title}"
+        f"Added feed #{feed_id}: {html.escape(title, quote=False)}\n"
+        "New articles will appear in the next daily digest."
     )
 
 
@@ -166,6 +169,60 @@ async def cmd_remove_feed(
         await message.reply_text(f"No feed with id {feed_id}.")
 
 
+@admin_only
+async def cmd_digest_now(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle /digest_now: flush the pending queue immediately."""
+    message = update.message
+    if message is None:
+        return
+
+    scheduler = context.application.bot_data.get("scheduler")
+    if scheduler is None:
+        await message.reply_text("Digest scheduler is not ready yet.")
+        return
+
+    status = await message.reply_text("Building digest...")
+    feeds_sent, articles_sent = await scheduler.send_digest(force=True)
+    if articles_sent:
+        summary = (
+            f"Digest sent: {articles_sent} item(s) from {feeds_sent} feed(s)."
+        )
+    else:
+        summary = "Nothing new to send right now."
+    await status.edit_text(summary)
+
+
+@admin_only
+async def cmd_status(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle /status: report queue size and schedule."""
+    message = update.message
+    if message is None:
+        return
+
+    db: Database = context.application.bot_data["db"]
+    scheduler = context.application.bot_data.get("scheduler")
+
+    feeds = db.list_feeds(active_only=True)
+    pending = db.count_pending()
+    last = db.get_meta("last_digest_date") or "never"
+
+    lines = [
+        f"Feeds: {len(feeds)} active",
+        f"Pending articles: {pending}",
+        f"Last digest: {last}",
+    ]
+    if scheduler is not None and scheduler.next_run is not None:
+        lines.append(
+            "Next digest: "
+            f"{scheduler.next_run.strftime('%Y-%m-%d %H:%M')} ({scheduler.tz.key})"
+        )
+    await message.reply_text("\n".join(lines))
+
+
 async def _parse_feed_async(url: str):
     """Parse a feed off the event loop to keep the bot responsive."""
     import asyncio
@@ -173,39 +230,23 @@ async def _parse_feed_async(url: str):
     return await asyncio.to_thread(parse_feed, url)
 
 
-def format_article(article: Article) -> str:
-    """Render an article as an HTML-formatted Telegram message."""
-    title = html.escape(article.title)
-    feed_title = html.escape(article.feed_title)
-    published = html.escape(article.published) if article.published else ""
-
-    parts = [
-        f"<b>{feed_title}</b>",
-        f"<a href=\"{html.escape(article.link, quote=True)}\">{title}</a>",
-    ]
-    if published:
-        parts.append(published)
-    return "\n".join(parts)
-
-
-async def send_article(
-    application: Application, chat_id: int, article: Article
+async def send_digest_message(
+    application: Application, chat_id: int, text: str
 ) -> None:
-    """Send a formatted article message to a chat.
+    """Send one formatted digest page with link previews disabled.
 
-    Raises TelegramError so the caller can decide whether to mark the article
-    processed.
+    Raises:
+        TelegramError: if Telegram rejects the message.
     """
-    text = format_article(article)
     try:
         await application.bot.send_message(
             chat_id=chat_id,
             text=text,
             parse_mode=ParseMode.HTML,
-            disable_web_page_preview=False,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
     except TelegramError:
-        logger.exception("Failed to send article to chat %d", chat_id)
+        logger.exception("Failed to send digest to chat %d", chat_id)
         raise
 
 
@@ -216,11 +257,14 @@ def build_application(
     application = Application.builder().token(token).build()
     application.bot_data["admin_id"] = admin_id
     application.bot_data["db"] = db
+    application.bot_data["scheduler"] = None
 
     application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("help", cmd_help))
     application.add_handler(CommandHandler("add_feed", cmd_add_feed))
     application.add_handler(CommandHandler("list_feeds", cmd_list_feeds))
     application.add_handler(CommandHandler("remove_feed", cmd_remove_feed))
+    application.add_handler(CommandHandler("digest_now", cmd_digest_now))
+    application.add_handler(CommandHandler("status", cmd_status))
 
     return application

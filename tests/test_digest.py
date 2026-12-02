@@ -1,0 +1,332 @@
+"""Tests for digest rendering, scheduling and database migration."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, time as dtime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from database import Database
+from digest import (
+    MESSAGE_LIMIT,
+    DigestScheduler,
+    build_digest_pages,
+    group_by_feed,
+)
+from telegram_bot import send_digest_message
+
+TZ = ZoneInfo("Asia/Jakarta")
+
+
+def make_row(index: int = 0, summary: str = "Short summary.", **overrides) -> dict:
+    row = {
+        "id": index + 1,
+        "feed_id": 1,
+        "article_id": f"article-{index}",
+        "title": f"Article {index}",
+        "link": f"https://example.com/{index}",
+        "summary": summary,
+        "published": "Feb 21, 2026",
+        "feed_title": "Example Feed",
+    }
+    row.update(overrides)
+    return row
+
+
+class TempDatabaseTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db_path = str(Path(self._tmp.name) / "test.db")
+        self.db = Database(self.db_path)
+
+    def add_feed(self, title: str = "Example Feed") -> int:
+        feed_id = self.db.add_feed("https://example.com/feed", title)
+        assert feed_id is not None
+        return feed_id
+
+    def queue_article(self, feed_id: int, index: int, summary: str = "Body.") -> None:
+        self.db.save_article(
+            feed_id=feed_id,
+            article_id=f"article-{index}",
+            title=f"Article {index}",
+            link=f"https://example.com/{index}",
+            summary=summary,
+            published="Feb 21, 2026",
+        )
+
+
+class FormattingTests(unittest.TestCase):
+    def test_long_summary_is_truncated_at_word_boundary(self) -> None:
+        summary = "word " * 400
+        pages = build_digest_pages("Feed", [make_row(summary=summary)], 220)
+        text = pages[0]
+        self.assertIn("\u2026", text)
+        self.assertLess(len(text), 700)
+
+    def test_header_and_item_numbering(self) -> None:
+        rows = [make_row(0), make_row(1)]
+        pages = build_digest_pages("The Hacker News", rows, 220)
+        self.assertEqual(len(pages), 1)
+        self.assertTrue(pages[0].startswith("🔔 <b>RSS Update: The Hacker News</b>"))
+        self.assertIn("New items: 2", pages[0])
+        self.assertIn("1. <b><a href=\"https://example.com/0\">", pages[0])
+        self.assertIn("2. <b><a href=\"https://example.com/1\">", pages[0])
+
+    def test_html_is_escaped(self) -> None:
+        row = make_row(title="A & B <script>", summary="x < y & z")
+        pages = build_digest_pages("Feed & Co", [row], 220)
+        text = pages[0]
+        self.assertIn("Feed &amp; Co", text)
+        self.assertIn("A &amp; B &lt;script&gt;", text)
+        self.assertIn("x &lt; y &amp; z", text)
+        self.assertNotIn("<script>", text)
+
+    def test_missing_link_renders_plain_title(self) -> None:
+        pages = build_digest_pages("Feed", [make_row(link="")], 220)
+        self.assertIn("1. <b>Article 0</b>", pages[0])
+        self.assertNotIn("<a href", pages[0])
+
+    def test_long_digest_is_paginated_within_limit(self) -> None:
+        rows = [make_row(i, summary="s" * 400) for i in range(40)]
+        pages = build_digest_pages("Feed", rows, 220)
+        self.assertGreater(len(pages), 1)
+        for page in pages:
+            self.assertLessEqual(len(page), MESSAGE_LIMIT)
+            self.assertLess(len(page), 4096)
+        self.assertIn("(cont. 2/", pages[1])
+
+    def test_group_by_feed(self) -> None:
+        rows = [make_row(0), make_row(1, feed_id=2), make_row(2)]
+        grouped = group_by_feed(rows)
+        self.assertEqual(sorted(grouped), [1, 2])
+        self.assertEqual(len(grouped[1]), 2)
+
+
+class DatabaseTests(TempDatabaseTestCase):
+    def test_pending_queue_and_mark_notified(self) -> None:
+        feed_id = self.add_feed()
+        self.queue_article(feed_id, 0)
+        self.queue_article(feed_id, 1)
+        self.assertEqual(self.db.count_pending(), 2)
+
+        rows = self.db.get_pending_articles()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["feed_title"], "Example Feed")
+
+        self.db.mark_notified([int(r["id"]) for r in rows])
+        self.assertEqual(self.db.count_pending(), 0)
+
+    def test_duplicate_article_is_rejected(self) -> None:
+        feed_id = self.add_feed()
+        self.queue_article(feed_id, 0)
+        self.assertFalse(
+            self.db.save_article(
+                feed_id, "article-0", "t", "https://example.com/0", "s", "d"
+            )
+        )
+
+    def test_meta_roundtrip(self) -> None:
+        self.assertIsNone(self.db.get_meta("missing"))
+        self.db.set_meta("last_digest_date", "2026-02-21")
+        self.db.set_meta("last_digest_date", "2026-02-22")
+        self.assertEqual(self.db.get_meta("last_digest_date"), "2026-02-22")
+
+    def test_legacy_schema_is_migrated_and_backfilled(self) -> None:
+        legacy = str(Path(self._tmp.name) / "legacy.db")
+        conn = sqlite3.connect(legacy)
+        conn.executescript(
+            """
+            CREATE TABLE feeds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT UNIQUE NOT NULL,
+                title TEXT,
+                added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                active BOOLEAN DEFAULT 1
+            );
+            CREATE TABLE articles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                feed_id INTEGER NOT NULL,
+                article_id TEXT NOT NULL,
+                processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(feed_id, article_id)
+            );
+            INSERT INTO feeds (url, title) VALUES ('https://example.com/feed', 'Old');
+            INSERT INTO articles (feed_id, article_id) VALUES (1, 'old-1');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        db = Database(legacy)
+        self.assertEqual(db.count_pending(), 0)
+        rows = db.list_feeds()
+        self.assertEqual(len(rows), 1)
+        # New rows still work after the ALTER TABLE migration.
+        db.save_article(1, "new-1", "t", "https://example.com/1", "s", "d")
+        self.assertEqual(db.count_pending(), 1)
+
+
+class SchedulerTests(TempDatabaseTestCase):
+    def make_scheduler(self, sent: list[str], fail: bool = False) -> DigestScheduler:
+        async def send(text: str) -> None:
+            if fail:
+                raise RuntimeError("telegram down")
+            sent.append(text)
+
+        return DigestScheduler(
+            db=self.db,
+            send=send,
+            timezone=TZ,
+            digest_time=dtime(8, 0),
+            summary_chars=220,
+        )
+
+    def test_send_digest_groups_by_feed_and_marks_notified(self) -> None:
+        first = self.add_feed("Feed One")
+        second = self.db.add_feed("https://example.com/two", "Feed Two")
+        assert second is not None
+        self.queue_article(first, 0)
+        self.queue_article(first, 1)
+        self.queue_article(second, 2)
+
+        sent: list[str] = []
+        scheduler = self.make_scheduler(sent)
+        feeds_sent, articles_sent = asyncio.run(scheduler.send_digest())
+
+        self.assertEqual((feeds_sent, articles_sent), (2, 3))
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(self.db.count_pending(), 0)
+        self.assertEqual(
+            self.db.get_meta("last_digest_date"),
+            datetime.now(TZ).date().isoformat(),
+        )
+
+    def test_failed_send_keeps_articles_pending(self) -> None:
+        feed_id = self.add_feed()
+        self.queue_article(feed_id, 0)
+
+        scheduler = self.make_scheduler([], fail=True)
+        feeds_sent, articles_sent = asyncio.run(scheduler.send_digest())
+
+        self.assertEqual((feeds_sent, articles_sent), (0, 0))
+        self.assertEqual(self.db.count_pending(), 1)
+
+    def test_catch_up_does_nothing_on_first_run(self) -> None:
+        feed_id = self.add_feed()
+        self.queue_article(feed_id, 0)
+
+        sent: list[str] = []
+        scheduler = self.make_scheduler(sent)
+        asyncio.run(scheduler.catch_up_if_due())
+
+        self.assertEqual(sent, [])
+        self.assertEqual(self.db.count_pending(), 1)
+
+    def test_catch_up_sends_missed_digest(self) -> None:
+        feed_id = self.add_feed()
+        self.queue_article(feed_id, 0)
+        yesterday = (datetime.now(TZ).date() - timedelta(days=1)).isoformat()
+        self.db.set_meta("last_digest_date", yesterday)
+
+        sent: list[str] = []
+        scheduler = DigestScheduler(
+            db=self.db,
+            send=lambda text: _collect(sent, text),
+            timezone=TZ,
+            digest_time=dtime(0, 0),
+            summary_chars=220,
+        )
+        asyncio.run(scheduler.catch_up_if_due())
+
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.db.count_pending(), 0)
+
+    def test_next_run_is_in_the_future(self) -> None:
+        scheduler = self.make_scheduler([])
+        now = datetime.now(TZ)
+        target = scheduler._next_occurrence(now)
+        self.assertGreater(target, now)
+        self.assertLessEqual(target - now, timedelta(days=1))
+
+
+async def _collect(sent: list[str], text: str) -> None:
+    sent.append(text)
+
+
+class MonitorTests(TempDatabaseTestCase):
+    def _fake_feed(self, count: int):
+        import feedparser
+
+        entries = [
+            feedparser.FeedParserDict(
+                id=f"entry-{i}",
+                title=f"Entry {i}",
+                link=f"https://example.com/{i}",
+                summary="Body text.",
+                published="Feb 21, 2026",
+            )
+            for i in range(count)
+        ]
+        return feedparser.FeedParserDict(
+            feed=feedparser.FeedParserDict(title="Fake Feed"),
+            entries=entries,
+        )
+
+    def _poll_with(self, fake, first_run_max_items: int) -> int:
+        import rss_monitor as rss_module
+
+        original = rss_module.parse_feed
+        rss_module.parse_feed = lambda url: fake
+        try:
+            monitor = rss_module.RSSMonitor(
+                self.db, 15, first_run_max_items=first_run_max_items
+            )
+            return asyncio.run(monitor.poll_once())
+        finally:
+            rss_module.parse_feed = original
+
+    def test_first_poll_caps_backlog(self) -> None:
+        feed_id = self.add_feed("Fake Feed")
+        queued = self._poll_with(self._fake_feed(25), first_run_max_items=10)
+
+        self.assertEqual(queued, 10)
+        self.assertEqual(self.db.count_pending(), 10)
+        self.assertEqual(self.db.count_articles(feed_id), 25)
+
+        # A second poll must not re-queue anything.
+        self.assertEqual(self._poll_with(self._fake_feed(25), 10), 0)
+        self.assertEqual(self.db.count_pending(), 10)
+
+    def test_first_poll_without_cap_queues_everything(self) -> None:
+        self.add_feed("Fake Feed")
+        queued = self._poll_with(self._fake_feed(25), first_run_max_items=0)
+        self.assertEqual(queued, 25)
+
+
+class LinkPreviewTests(unittest.TestCase):
+    def test_send_disables_link_previews(self) -> None:
+        captured: dict = {}
+
+        class FakeBot:
+            async def send_message(self, **kwargs):
+                captured.update(kwargs)
+
+        class FakeApplication:
+            bot = FakeBot()
+
+        asyncio.run(
+            send_digest_message(FakeApplication(), 42, "<b>hi</b>")  # type: ignore[arg-type]
+        )
+
+        self.assertEqual(captured["chat_id"], 42)
+        self.assertTrue(captured["link_preview_options"].is_disabled)
+        self.assertNotIn("disable_web_page_preview", captured)
+
+
+if __name__ == "__main__":
+    unittest.main()
