@@ -14,9 +14,11 @@ from database import Database
 from digest import (
     MESSAGE_LIMIT,
     DigestScheduler,
+    build_curated_pages,
     build_digest_pages,
     group_by_feed,
 )
+from curator import Curation, CuratedItem
 from telegram_bot import send_digest_message
 
 TZ = ZoneInfo("Asia/Jakarta")
@@ -106,6 +108,24 @@ class FormattingTests(unittest.TestCase):
         self.assertEqual(sorted(grouped), [1, 2])
         self.assertEqual(len(grouped[1]), 2)
 
+    def test_curated_pages_show_intro_and_only_selected_items(self) -> None:
+        rows = [make_row(0), make_row(1), make_row(2)]
+        curation = Curation(
+            intro="Top picks.",
+            items=[CuratedItem(1, "AI one."), CuratedItem(3, "AI three.")],
+        )
+        pages = build_curated_pages("Feed", "vulnerability", curation, rows, 320)
+        text = pages[0]
+
+        self.assertIn("vulnerability", text)
+        self.assertIn("2 item(s)", text)
+        self.assertIn("<i>Top picks.</i>", text)
+        self.assertIn("AI one.", text)
+        self.assertIn("AI three.", text)
+        self.assertIn("Article 0", text)
+        self.assertNotIn("Article 1", text)
+        self.assertIn("Article 2", text)
+
 
 class DatabaseTests(TempDatabaseTestCase):
     def test_pending_queue_and_mark_notified(self) -> None:
@@ -135,6 +155,22 @@ class DatabaseTests(TempDatabaseTestCase):
         self.db.set_meta("last_digest_date", "2026-02-21")
         self.db.set_meta("last_digest_date", "2026-02-22")
         self.assertEqual(self.db.get_meta("last_digest_date"), "2026-02-22")
+
+    def test_feed_profile_roundtrip(self) -> None:
+        feed_id = self.add_feed()
+        self.assertTrue(
+            self.db.set_feed_profile(feed_id, category="news", prompt="skip ads")
+        )
+        feed = self.db.get_feed(feed_id)
+        assert feed is not None
+        self.assertEqual(feed["category"], "news")
+        self.assertEqual(feed["prompt"], "skip ads")
+
+        self.db.set_feed_profile(feed_id, prompt="only CVEs")
+        feed = self.db.get_feed(feed_id)
+        assert feed is not None
+        self.assertEqual(feed["category"], "news")
+        self.assertEqual(feed["prompt"], "only CVEs")
 
     def test_legacy_schema_is_migrated_and_backfilled(self) -> None:
         legacy = str(Path(self._tmp.name) / "legacy.db")
@@ -295,6 +331,77 @@ class SchedulerTests(TempDatabaseTestCase):
 
         self.assertEqual((fetched, articles_sent), (0, 1))
         self.assertEqual(len(sent), 1)
+
+    def test_curation_drops_items_but_marks_them_seen(self) -> None:
+        feed_id = self.add_feed()
+        self.queue_article(feed_id, 0)
+        self.queue_article(feed_id, 1)
+        self.db.set_feed_profile(feed_id, category="vulnerability")
+        sent: list[str] = []
+
+        async def curate(title, category, prompt, rows):
+            self.assertEqual(category, "vulnerability")
+            return Curation(
+                intro="One pick.", items=[CuratedItem(2, "AI summary two.")]
+            )
+
+        scheduler = DigestScheduler(
+            db=self.db,
+            send=lambda text: _collect(sent, text),
+            timezone=TZ,
+            digest_time=dtime(7, 0),
+            summary_chars=320,
+            curate=curate,
+        )
+        feeds_sent, articles_sent = asyncio.run(scheduler.send_digest())
+
+        self.assertEqual((feeds_sent, articles_sent), (1, 1))
+        self.assertIn("AI summary two.", sent[0])
+        self.assertNotIn("Article 0", sent[0])
+        self.assertEqual(self.db.count_pending(), 0)
+
+    def test_curation_failure_falls_back_to_plain_digest(self) -> None:
+        feed_id = self.add_feed()
+        self.queue_article(feed_id, 0)
+        sent: list[str] = []
+
+        async def curate(title, category, prompt, rows):
+            raise RuntimeError("api down")
+
+        scheduler = DigestScheduler(
+            db=self.db,
+            send=lambda text: _collect(sent, text),
+            timezone=TZ,
+            digest_time=dtime(7, 0),
+            summary_chars=320,
+            curate=curate,
+        )
+        feeds_sent, articles_sent = asyncio.run(scheduler.send_digest())
+
+        self.assertEqual((feeds_sent, articles_sent), (1, 1))
+        self.assertIn("Article 0", sent[0])
+
+    def test_curation_keeping_nothing_sends_nothing(self) -> None:
+        feed_id = self.add_feed()
+        self.queue_article(feed_id, 0)
+        sent: list[str] = []
+
+        async def curate(title, category, prompt, rows):
+            return Curation(intro="", items=[])
+
+        scheduler = DigestScheduler(
+            db=self.db,
+            send=lambda text: _collect(sent, text),
+            timezone=TZ,
+            digest_time=dtime(7, 0),
+            summary_chars=320,
+            curate=curate,
+        )
+        feeds_sent, articles_sent = asyncio.run(scheduler.send_digest())
+
+        self.assertEqual((feeds_sent, articles_sent), (0, 0))
+        self.assertEqual(sent, [])
+        self.assertEqual(self.db.count_pending(), 0)
 
 
 async def _collect(sent: list[str], text: str) -> None:

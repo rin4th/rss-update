@@ -8,11 +8,13 @@ import os
 import signal
 import sys
 from datetime import time as dtime
+from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
 from database import Database
+from curator import Curator
 from digest import DEFAULT_SUMMARY_CHARS, DigestScheduler
 from rss_monitor import FeedCollector
 from telegram_bot import build_application, send_digest_message
@@ -63,6 +65,12 @@ def load_config() -> dict:
     summary_raw = os.getenv("SUMMARY_MAX_CHARS", str(DEFAULT_SUMMARY_CHARS))
     send_empty_raw = os.getenv("SEND_EMPTY_DIGEST", "false")
     first_run_raw = os.getenv("FIRST_RUN_MAX_ITEMS", "10")
+    ai_enabled_raw = os.getenv("AI_ENABLED", "true")
+    ai_base_url = os.getenv("AI_BASE_URL", "http://10.7.0.1:20128/v1")
+    ai_key = os.getenv("AI_API_KEY", "")
+    ai_model = os.getenv("AI_MODEL", "ocg/deepseek-v4.1-flash")
+    ai_language = os.getenv("AI_LANGUAGE", "English")
+    ai_timeout_raw = os.getenv("AI_TIMEOUT_SECONDS", "60")
 
     if not token:
         logger.error("TELEGRAM_BOT_TOKEN is required")
@@ -93,6 +101,19 @@ def load_config() -> dict:
         sys.exit(1)
 
     try:
+        ai_timeout = float(ai_timeout_raw)
+    except ValueError:
+        logger.error("AI_TIMEOUT_SECONDS must be a number")
+        sys.exit(1)
+
+    ai_enabled = ai_enabled_raw.strip().lower() in {"1", "true", "yes", "on"}
+    if ai_enabled and not ai_key:
+        logger.warning(
+            "AI_ENABLED is set but AI_API_KEY is empty; sending plain previews"
+        )
+        ai_enabled = False
+
+    try:
         tz = ZoneInfo(tz_name)
     except ZoneInfoNotFoundError:
         logger.error("Unknown TIMEZONE %r (use an IANA name)", tz_name)
@@ -107,6 +128,14 @@ def load_config() -> dict:
         "summary_chars": summary_chars,
         "send_empty": send_empty_raw.strip().lower() in {"1", "true", "yes", "on"},
         "first_run_max_items": first_run_max_items,
+        "ai": {
+            "enabled": ai_enabled,
+            "base_url": ai_base_url,
+            "api_key": ai_key,
+            "model": ai_model,
+            "language": ai_language,
+            "timeout": ai_timeout,
+        },
     }
 
 
@@ -126,6 +155,20 @@ async def run() -> None:
         db=db, first_run_max_items=config["first_run_max_items"]
     )
 
+    curator: Optional[Curator] = None
+    ai = config["ai"]
+    if ai["enabled"]:
+        curator = Curator(
+            base_url=ai["base_url"],
+            api_key=ai["api_key"],
+            model=ai["model"],
+            language=ai["language"],
+            timeout=ai["timeout"],
+        )
+        logger.info("AI curation enabled (model=%s)", ai["model"])
+    else:
+        logger.info("AI curation disabled; digests use plain previews")
+
     scheduler = DigestScheduler(
         db=db,
         send=deliver,
@@ -134,6 +177,7 @@ async def run() -> None:
         summary_chars=config["summary_chars"],
         send_empty=config["send_empty"],
         collect=collector.collect,
+        curate=curator.curate if curator is not None else None,
     )
     application.bot_data["scheduler"] = scheduler
 

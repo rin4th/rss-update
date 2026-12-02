@@ -10,19 +10,23 @@ from typing import Awaitable, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from database import Database
+from curator import Curation
 
 logger = logging.getLogger(__name__)
 
 # Telegram rejects messages longer than 4096 characters after entity parsing.
 # Stay well below that so HTML entities and the "cont." header never overflow.
 MESSAGE_LIMIT = 3800
-DEFAULT_SUMMARY_CHARS = 220
+DEFAULT_SUMMARY_CHARS = 320
 MAX_TITLE_CHARS = 200
 
 LAST_DIGEST_KEY = "last_digest_date"
 
 SendCallback = Callable[[str], Awaitable[None]]
 CollectCallback = Callable[[], Awaitable[int]]
+CurateCallback = Callable[
+    [str, str, str, Sequence], Awaitable[Optional[Curation]]
+]
 
 
 def _shorten(text: str, limit: int) -> str:
@@ -37,13 +41,19 @@ def _shorten(text: str, limit: int) -> str:
 
 
 def _format_item(
-    index: int, row, summary_chars: int = DEFAULT_SUMMARY_CHARS
+    index: int,
+    row,
+    summary_chars: int = DEFAULT_SUMMARY_CHARS,
+    summary_override: Optional[str] = None,
 ) -> str:
     """Render one digest entry: numbered title link, date, short summary."""
     title = _shorten(row["title"] or "(no title)", MAX_TITLE_CHARS)
     link = (row["link"] or "").strip()
     published = _shorten(row["published"] or "", 40)
-    summary = _shorten(row["summary"] or "", summary_chars)
+    summary = _shorten(
+        row["summary"] if summary_override is None else summary_override,
+        summary_chars,
+    )
 
     title_html = html.escape(title, quote=False)
     if link.startswith(("http://", "https://")):
@@ -124,6 +134,54 @@ def build_digest_pages(
     return _paginate(header, blocks, message_limit)
 
 
+def build_curated_pages(
+    feed_title: str,
+    category: str,
+    curation: Curation,
+    rows: Sequence,
+    summary_chars: int = DEFAULT_SUMMARY_CHARS,
+    message_limit: int = MESSAGE_LIMIT,
+) -> list[str]:
+    """Render a curated feed digest: intro line plus the model-selected items.
+
+    Args:
+        feed_title: Title of the feed.
+        category: Category label for the header, may be empty.
+        curation: Items selected by the model, indexed from the input order.
+        rows: Pending article rows, in the order sent to the model.
+        summary_chars: Maximum characters of the AI summary per entry.
+        message_limit: Maximum characters per Telegram message.
+
+    Returns:
+        List of HTML-formatted messages ready to send, in order.
+    """
+    selected = {item.index: item for item in curation.items}
+    blocks: list[str] = []
+    for position, row in enumerate(rows, 1):
+        item = selected.get(position)
+        if item is None:
+            continue
+        blocks.append(
+            _format_item(
+                len(blocks) + 1,
+                row,
+                summary_chars,
+                summary_override=item.summary,
+            )
+        )
+
+    header_lines = [
+        f"\U0001f514 <b>RSS Update: {html.escape(feed_title, quote=False)}</b>"
+    ]
+    meta = [html.escape(category, quote=False)] if category else []
+    meta.append(f"{len(blocks)} item(s)")
+    header_lines.append(" \u00b7 ".join(meta))
+    if curation.intro:
+        header_lines.append(f"<i>{html.escape(curation.intro, quote=False)}</i>")
+
+    return _paginate("\n".join(header_lines), blocks, message_limit)
+
+
 def group_by_feed(rows: Sequence) -> dict[int, list]:
     """Group pending article rows by feed id, preserving query order."""
     grouped: dict[int, list] = {}
@@ -144,6 +202,7 @@ class DigestScheduler:
         summary_chars: int = DEFAULT_SUMMARY_CHARS,
         send_empty: bool = False,
         collect: Optional[CollectCallback] = None,
+        curate: Optional[CurateCallback] = None,
     ) -> None:
         """Initialize the scheduler.
 
@@ -155,6 +214,7 @@ class DigestScheduler:
             summary_chars: Maximum summary length per entry.
             send_empty: Whether to send a digest for feeds with no new items.
             collect: Async callback that fetches all sources into the queue.
+            curate: Async callback that selects and summarizes items per feed.
         """
         self.db = db
         self.send = send
@@ -163,6 +223,7 @@ class DigestScheduler:
         self.summary_chars = summary_chars
         self.send_empty = send_empty
         self.collect = collect
+        self.curate = curate
         self.next_run: Optional[datetime] = None
         self._lock = asyncio.Lock()
 
@@ -282,9 +343,55 @@ class DigestScheduler:
 
             for feed_id, feed_rows in grouped.items():
                 feed_title = feed_rows[0]["feed_title"] or f"Feed #{feed_id}"
-                pages = build_digest_pages(
-                    feed_title, feed_rows, self.summary_chars
-                )
+                category = feed_rows[0]["feed_category"] or ""
+                prompt = feed_rows[0]["feed_prompt"] or ""
+
+                curation: Optional[Curation] = None
+                if self.curate is not None:
+                    try:
+                        curation = await self.curate(
+                            feed_title, category, prompt, feed_rows
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "Curation failed for %s; using plain digest",
+                            feed_title,
+                        )
+
+                if curation is not None and not curation.items:
+                    logger.info("Curation kept nothing for %s", feed_title)
+                    if self.send_empty:
+                        note = (
+                            f"\U0001f514 <b>RSS Update: "
+                            f"{html.escape(feed_title, quote=False)}</b>\n\n"
+                            "Nothing worth your time today."
+                        )
+                        try:
+                            await self.send(note)
+                        except Exception:
+                            logger.exception("Failed to send empty note")
+                    self.db.mark_notified(
+                        [int(row["id"]) for row in feed_rows]
+                    )
+                    continue
+
+                if curation is not None:
+                    pages = build_curated_pages(
+                        feed_title,
+                        category,
+                        curation,
+                        feed_rows,
+                        self.summary_chars,
+                    )
+                    rendered = len(curation.items)
+                else:
+                    pages = build_digest_pages(
+                        feed_title, feed_rows, self.summary_chars
+                    )
+                    rendered = len(feed_rows)
+
                 try:
                     for page in pages:
                         await self.send(page)
@@ -297,10 +404,11 @@ class DigestScheduler:
 
                 self.db.mark_notified([int(row["id"]) for row in feed_rows])
                 feeds_sent += 1
-                articles_sent += len(feed_rows)
+                articles_sent += rendered
                 logger.info(
-                    "Digest sent for %s: %d item(s) in %d message(s)",
+                    "Digest sent for %s: %d of %d item(s) in %d message(s)",
                     feed_title,
+                    rendered,
                     len(feed_rows),
                     len(pages),
                 )

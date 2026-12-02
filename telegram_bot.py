@@ -32,10 +32,12 @@ HELP_MESSAGE = (
     "Available commands:\n\n"
     "/start - Show welcome message\n"
     "/help - Show this help text\n"
-    "/add_feed <RSS_URL> - Add a new RSS feed\n"
+    "/add_feed <RSS_URL> [category] - Add a new RSS feed\n"
     "/list_feeds - List monitored feeds\n"
     "/remove_feed <FEED_ID> - Remove a feed by id\n"
-    "/digest_now - Send today's digest immediately\n"
+    "/set_category <FEED_ID> <name> - Set a feed's category\n"
+    "/set_prompt <FEED_ID> <text> - Instruction for the AI curator\n"
+    "/digest_now - Fetch sources and send the digest immediately\n"
     "/status - Show pending items and the next digest time"
 )
 
@@ -94,10 +96,11 @@ async def cmd_add_feed(
         return
 
     if not context.args:
-        await message.reply_text("Usage: /add_feed <RSS_URL>")
+        await message.reply_text("Usage: /add_feed <RSS_URL> [category]")
         return
 
     url = context.args[0].strip()
+    category = " ".join(context.args[1:]).strip()
     db: Database = context.application.bot_data["db"]
 
     parsed = await _parse_feed_async(url)
@@ -114,10 +117,15 @@ async def cmd_add_feed(
         await message.reply_text("That feed is already in the list.")
         return
 
-    await message.reply_text(
-        f"Added feed #{feed_id}: {html.escape(title, quote=False)}\n"
-        "New articles will appear in the next daily digest."
+    if category:
+        db.set_feed_profile(feed_id, category=category)
+
+    reply = (
+        f"Added feed #{feed_id}: {html.escape(title, quote=False)}"
+        + (f" [{html.escape(category, quote=False)}]" if category else "")
+        + "\nNew articles will appear in the next daily digest."
     )
+    await message.reply_text(reply)
 
 
 @admin_only
@@ -139,7 +147,12 @@ async def cmd_list_feeds(
     lines = ["Monitored feeds:"]
     for feed in feeds:
         title = feed["title"] or "(no title)"
-        lines.append(f"#{feed['id']} - {title}\n  {feed['url']}")
+        category = feed["category"] or "uncategorised"
+        lines.append(
+            f"#{feed['id']} - {title} [{category}]\n  {feed['url']}"
+        )
+        if feed["prompt"]:
+            lines.append(f"  prompt: {feed['prompt']}")
     await message.reply_text("\n".join(lines))
 
 
@@ -165,6 +178,66 @@ async def cmd_remove_feed(
     db: Database = context.application.bot_data["db"]
     if db.remove_feed(feed_id):
         await message.reply_text(f"Removed feed #{feed_id}.")
+    else:
+        await message.reply_text(f"No feed with id {feed_id}.")
+
+
+@admin_only
+async def cmd_set_category(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle /set_category <FEED_ID> <name>."""
+    message = update.message
+    if message is None:
+        return
+
+    args = context.args or []
+    if len(args) < 2:
+        await message.reply_text("Usage: /set_category <FEED_ID> <name>")
+        return
+
+    try:
+        feed_id = int(args[0])
+    except ValueError:
+        await message.reply_text("Feed id must be an integer.")
+        return
+
+    category = " ".join(args[1:]).strip()
+    db: Database = context.application.bot_data["db"]
+    if db.set_feed_profile(feed_id, category=category):
+        await message.reply_text(
+            f"Feed #{feed_id} category set to: {category}"
+        )
+    else:
+        await message.reply_text(f"No feed with id {feed_id}.")
+
+
+@admin_only
+async def cmd_set_prompt(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle /set_prompt <FEED_ID> <instruction>."""
+    message = update.message
+    if message is None:
+        return
+
+    args = context.args or []
+    if len(args) < 2:
+        await message.reply_text("Usage: /set_prompt <FEED_ID> <instruction>")
+        return
+
+    try:
+        feed_id = int(args[0])
+    except ValueError:
+        await message.reply_text("Feed id must be an integer.")
+        return
+
+    prompt = " ".join(args[1:]).strip()
+    db: Database = context.application.bot_data["db"]
+    if db.set_feed_profile(feed_id, prompt=prompt):
+        await message.reply_text(
+            f"Feed #{feed_id} instruction set to: {prompt}"
+        )
     else:
         await message.reply_text(f"No feed with id {feed_id}.")
 
@@ -265,6 +338,8 @@ def build_application(
     application.add_handler(CommandHandler("add_feed", cmd_add_feed))
     application.add_handler(CommandHandler("list_feeds", cmd_list_feeds))
     application.add_handler(CommandHandler("remove_feed", cmd_remove_feed))
+    application.add_handler(CommandHandler("set_category", cmd_set_category))
+    application.add_handler(CommandHandler("set_prompt", cmd_set_prompt))
     application.add_handler(CommandHandler("digest_now", cmd_digest_now))
     application.add_handler(CommandHandler("status", cmd_status))
 

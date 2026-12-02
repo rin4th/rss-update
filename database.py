@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS feeds (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     url TEXT UNIQUE NOT NULL,
     title TEXT,
+    category TEXT,
+    prompt TEXT,
     added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     active BOOLEAN DEFAULT 1
 );
@@ -101,6 +103,7 @@ class Database:
             conn.execute(SCHEMA_META)
             conn.execute(INDEX_ARTICLES)
             self._ensure_columns(conn)
+            self._ensure_feed_columns(conn)
             conn.execute(INDEX_PENDING)
         logger.info("Database schema initialized at %s", self.db_path)
 
@@ -125,6 +128,14 @@ class Database:
         if added_notified:
             conn.execute("UPDATE articles SET notified = 1")
             logger.info("Migrated articles table: legacy rows marked as notified")
+
+    @staticmethod
+    def _ensure_feed_columns(conn: sqlite3.Connection) -> None:
+        """Add per-source curation columns introduced after the first release."""
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(feeds)")}
+        for name, ddl in (("category", "TEXT"), ("prompt", "TEXT")):
+            if name not in existing:
+                conn.execute(f"ALTER TABLE feeds ADD COLUMN {name} {ddl}")
 
     def add_feed(self, url: str, title: Optional[str]) -> Optional[int]:
         """Insert a new feed and return its id, or None if it already exists.
@@ -169,7 +180,7 @@ class Database:
         Returns:
             List of feed rows ordered by id.
         """
-        query = "SELECT id, url, title, added_at, active FROM feeds"
+        query = "SELECT id, url, title, category, prompt, added_at, active FROM feeds"
         if active_only:
             query += " WHERE active = 1"
         query += " ORDER BY id"
@@ -180,9 +191,43 @@ class Database:
         """Fetch a single feed row by id."""
         with self._connect() as conn:
             return conn.execute(
-                "SELECT id, url, title, added_at, active FROM feeds WHERE id = ?",
+                "SELECT id, url, title, category, prompt, added_at, active "
+                "FROM feeds WHERE id = ?",
                 (feed_id,),
             ).fetchone()
+
+    def set_feed_profile(
+        self,
+        feed_id: int,
+        category: Optional[str] = None,
+        prompt: Optional[str] = None,
+    ) -> bool:
+        """Update a feed's category and/or curation instruction.
+
+        Args:
+            feed_id: Feed to update.
+            category: New category label, or None to leave unchanged.
+            prompt: New per-source instruction, or None to leave unchanged.
+
+        Returns:
+            True if the feed exists and was updated.
+        """
+        fields: list[str] = []
+        values: list[object] = []
+        if category is not None:
+            fields.append("category = ?")
+            values.append(category)
+        if prompt is not None:
+            fields.append("prompt = ?")
+            values.append(prompt)
+        if not fields:
+            return False
+        values.append(feed_id)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"UPDATE feeds SET {', '.join(fields)} WHERE id = ?", values
+            )
+            return cursor.rowcount > 0
 
     def is_article_processed(self, feed_id: int, article_id: str) -> bool:
         """Return whether an article has already been recorded.
@@ -246,7 +291,8 @@ class Database:
                 """
                 SELECT a.id, a.feed_id, a.article_id, a.title, a.link,
                        a.summary, a.published, a.processed_at,
-                       f.title AS feed_title, f.url AS feed_url
+                       f.title AS feed_title, f.url AS feed_url,
+                       f.category AS feed_category, f.prompt AS feed_prompt
                 FROM articles AS a
                 JOIN feeds AS f ON f.id = a.feed_id
                 WHERE a.notified = 0

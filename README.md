@@ -1,11 +1,14 @@
 # RSS Feed Monitor Telegram Bot
 
-A Python bot that fetches your RSS feeds once a day at a fixed local time and sends one compact digest per feed to a Telegram chat. Feeds are managed dynamically through bot commands and stored in SQLite.
+A Python bot that fetches your RSS feeds once a day at a fixed local time, has an LLM pick what is worth reading, and sends one compact digest per feed to a Telegram chat.
 
 ## Features
 
 - One fetch per day: at `DAILY_DIGEST_TIME` the bot pulls every source, then sends the digest (no background polling)
-- Short summaries (truncated, HTML stripped) and link previews disabled
+- AI curation per source: keeps actionable items (CVEs, breaches, exploited flaws, tooling), drops opinion, sponsored and personal-blog posts, and writes a short factual summary plus a "what matters today" line
+- Per-source `category` and free-text `prompt` to steer the model
+- Deterministic fallback: if the model is unreachable, the digest still goes out with plain previews
+- Short summaries and link previews disabled
 - Automatic catch-up: a digest missed during downtime is fetched and sent on restart
 - Failed sends keep their items queued for the next run
 - First digest of a new feed is capped so the backlog does not flood the chat
@@ -26,8 +29,9 @@ A Python bot that fetches your RSS feeds once a day at a fixed local time and se
 .
 ├── main.py             # Entry point: bot, collector and digest scheduler
 ├── database.py         # SQLite schema, migrations and CRUD
-├── rss_monitor.py      # Feed polling and article collection
+├── rss_monitor.py      # Feed fetching and article collection
 ├── digest.py           # Digest rendering and daily scheduler
+├── curator.py          # AI selection and summarization
 ├── telegram_bot.py     # Command handlers and message delivery
 ├── tests/              # Unit tests (stdlib unittest)
 ├── requirements.txt
@@ -46,7 +50,13 @@ TELEGRAM_BOT_TOKEN=123456:ABC...
 TELEGRAM_ADMIN_ID=123456789
 DAILY_DIGEST_TIME=07:00
 TIMEZONE=Asia/Jakarta
-SUMMARY_MAX_CHARS=220
+SUMMARY_MAX_CHARS=320
+AI_ENABLED=true
+AI_BASE_URL=http://10.7.0.1:20128/v1
+AI_API_KEY=your_router_key
+AI_MODEL=ocg/deepseek-v4.1-flash
+AI_LANGUAGE=English
+AI_TIMEOUT_SECONDS=60
 SEND_EMPTY_DIGEST=false
 FIRST_RUN_MAX_ITEMS=10
 DATABASE_PATH=data/rss_bot.db
@@ -58,7 +68,13 @@ DATABASE_PATH=data/rss_bot.db
 | `TELEGRAM_ADMIN_ID` | Numeric Telegram user id allowed to issue commands and receive digests |
 | `DAILY_DIGEST_TIME` | Local time the bot fetches sources and sends the digest, 24-hour `HH:MM` |
 | `TIMEZONE` | IANA timezone used to interpret `DAILY_DIGEST_TIME` |
-| `SUMMARY_MAX_CHARS` | Maximum summary characters per entry (default 220) |
+| `SUMMARY_MAX_CHARS` | Maximum characters of summary per entry (default 320) |
+| `AI_ENABLED` | `false` turns curation off and sends plain previews |
+| `AI_BASE_URL` | OpenAI-compatible base URL, e.g. `http://host:20128/v1` |
+| `AI_API_KEY` | Bearer token for that endpoint; empty disables curation |
+| `AI_MODEL` | Model id understood by the endpoint |
+| `AI_LANGUAGE` | Language for the generated summaries |
+| `AI_TIMEOUT_SECONDS` | Per-request timeout for the model call |
 | `SEND_EMPTY_DIGEST` | `true` sends a "no new items" message on quiet days |
 | `FIRST_RUN_MAX_ITEMS` | Items queued on a feed's first fetch (default 10, `0` = all) |
 | `DATABASE_PATH` | SQLite file path. In Docker this is set to `/app/data/rss_bot.db` |
@@ -97,9 +113,11 @@ All commands require that you are the configured `TELEGRAM_ADMIN_ID`.
 | --- | --- |
 | `/start` | Welcome message |
 | `/help` | List available commands |
-| `/add_feed <RSS_URL>` | Validate and add a new feed |
+| `/add_feed <RSS_URL> [category]` | Validate and add a new feed |
 | `/list_feeds` | Show all monitored feeds with their ids |
 | `/remove_feed <FEED_ID>` | Remove a feed by id |
+| `/set_category <FEED_ID> <name>` | Set the category label for a feed |
+| `/set_prompt <FEED_ID> <text>` | Per-source instruction for the AI curator |
 | `/digest_now` | Fetch sources and send the digest immediately |
 | `/status` | Pending item count, last digest date and next digest time |
 
@@ -112,12 +130,21 @@ The bot runs two concurrent tasks: the Telegram application (commands) and the d
 At `DAILY_DIGEST_TIME` in `TIMEZONE` the scheduler:
 
 1. Fetches every active feed once and stores the entries it has not seen before in the `articles` table with `notified = 0`.
-2. Groups the new entries by feed, renders one message per feed, and sends it.
-3. Marks those entries notified only after Telegram accepted the message.
+2. For each feed, sends the new entries to the model with the source's `category` and `prompt`, and gets back the ids worth keeping, a 1-2 sentence summary for each, and a short intro line.
+3. Renders one message per feed and sends it.
+4. Marks every entry notified after a successful send, including the ones the model dropped, so they do not resurface.
+
+Curation details:
+
+- The default policy is strict: keep vulnerabilities with severity, actively exploited flaws, breaches, malware campaigns and notable tool/defense releases; drop opinion, listicles, sponsored and personal-blog posts.
+- A feed's `prompt` is appended to that policy, so `/set_prompt 2 skip anything about crypto` narrows one source without touching the others.
+- If the model errors, returns invalid JSON twice, or is unreachable, that feed falls back to the plain preview digest. The 07:00 message is never lost because of the model.
+- Items dropped by the model are still marked seen, so tomorrow's digest does not re-litigate them.
+- Cost per feed per day is roughly 2k input and 600 output tokens.
 
 Delivery details:
 
-- Each entry is rendered as `N. title (link)`, the publication date, and a summary cut to `SUMMARY_MAX_CHARS` at a word boundary.
+- Each entry is rendered as `N. title (link)`, the publication date, and the AI summary cut to `SUMMARY_MAX_CHARS` at a word boundary.
 - Link previews are disabled, so Telegram does not attach the article page (or its long description) under every message.
 - Digests longer than Telegram's message limit are split into `(cont. i/n)` pages.
 - If a send fails, the entries stay queued and go out with the next digest.
@@ -134,6 +161,8 @@ Delivery details:
 | id | INTEGER PK AUTOINCREMENT |
 | url | TEXT UNIQUE NOT NULL |
 | title | TEXT |
+| category | TEXT |
+| prompt | TEXT |
 | added_at | TIMESTAMP DEFAULT CURRENT_TIMESTAMP |
 | active | BOOLEAN DEFAULT 1 |
 
@@ -172,5 +201,6 @@ python -m unittest discover -s tests -t .
 
 - "You are not authorized to use this bot." — your Telegram user id does not match `TELEGRAM_ADMIN_ID`.
 - No digest arriving — run `/status`: it shows the pending count and the next scheduled time. Check that `TIMEZONE` matches your wall clock; the container uses UTC internally, so a wrong timezone shifts the digest by hours.
+- Digest looks like plain previews instead of AI summaries — check the logs for "Curation unavailable"; the model endpoint was unreachable or returned junk. Verify `AI_BASE_URL` is reachable from the VPS and that `AI_API_KEY` is set.
 - Digest arrived empty or with old items — `FIRST_RUN_MAX_ITEMS` and the migration note above explain the first run.
 - "Could not parse that URL as an RSS feed" — the URL did not return a valid RSS or Atom document. Verify it in a browser.
