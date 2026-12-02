@@ -1,4 +1,4 @@
-"""RSS feed polling: collects new articles into the pending digest queue."""
+"""RSS feed fetching: collects new articles for the daily digest."""
 
 from __future__ import annotations
 
@@ -114,76 +114,48 @@ def _entry_link(entry: feedparser.FeedParserDict) -> str:
     return link
 
 
-class RSSMonitor:
-    """Polls all active feeds and queues new articles for the daily digest."""
+class FeedCollector:
+    """Fetches every active feed once and queues new articles for the digest."""
 
-    def __init__(
-        self,
-        db: Database,
-        interval_minutes: int,
-        first_run_max_items: int = 10,
-    ) -> None:
-        """Initialize the monitor.
+    def __init__(self, db: Database, first_run_max_items: int = 10) -> None:
+        """Initialize the collector.
 
         Args:
             db: Database wrapper used to track feeds and articles.
-            interval_minutes: How often to poll all feeds, in minutes.
-            first_run_max_items: On a feed's first poll, queue at most this many
-                of its newest items so a new subscription does not flood the
-                next digest with the whole backlog. 0 queues everything.
+            first_run_max_items: On a feed's first fetch, queue at most this
+                many of its newest items so a new subscription does not flood
+                the next digest with the whole backlog. 0 queues everything.
         """
         self.db = db
-        self.interval_seconds = max(60, interval_minutes * 60)
         self.first_run_max_items = max(0, first_run_max_items)
 
-    async def run_forever(self, first_poll: bool = True) -> None:
-        """Continuously poll feeds at the configured interval.
-
-        Args:
-            first_poll: Whether to poll immediately before the first sleep.
-        """
-        logger.info("RSS monitor starting (interval=%ds)", self.interval_seconds)
-        while True:
-            if first_poll:
-                try:
-                    await self.poll_once()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception("Unexpected error in poll cycle")
-                first_poll = False
-            await asyncio.sleep(self.interval_seconds)
-
-    async def poll_once(self) -> int:
-        """Poll every active feed exactly once.
+    async def collect(self) -> int:
+        """Fetch every active feed once.
 
         Returns:
-            Number of newly collected articles across all feeds.
+            Number of newly queued articles across all feeds.
         """
         feeds = self.db.list_feeds(active_only=True)
-        logger.info("Polling %d feed(s)", len(feeds))
+        logger.info("Fetching %d feed(s)", len(feeds))
         collected = 0
         for feed in feeds:
             try:
-                collected += await self._poll_feed(
+                collected += await self._collect_feed(
                     feed["id"], feed["url"], feed["title"]
                 )
-            except asyncio.CancelledError:
-                raise
             except Exception:
                 logger.exception(
-                    "Unexpected error polling feed %d (%s)",
+                    "Unexpected error fetching feed %d (%s)",
                     feed["id"],
                     feed["url"],
                 )
-        if collected:
-            logger.info("Collected %d new article(s)", collected)
+        logger.info("Fetched %d new article(s)", collected)
         return collected
 
-    async def _poll_feed(
+    async def _collect_feed(
         self, feed_id: int, url: str, stored_title: Optional[str]
     ) -> int:
-        """Poll a single feed and queue new articles.
+        """Fetch a single feed and queue its new articles.
 
         Returns:
             Number of new articles stored for this feed.
@@ -230,7 +202,7 @@ class RSSMonitor:
 
         if skipped:
             logger.info(
-                "Feed %s: first poll, queued newest %d of %d item(s)",
+                "Feed %s: first fetch, queued newest %d of %d item(s)",
                 feed_title,
                 collected,
                 collected + skipped,

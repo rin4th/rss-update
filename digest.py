@@ -22,6 +22,7 @@ MAX_TITLE_CHARS = 200
 LAST_DIGEST_KEY = "last_digest_date"
 
 SendCallback = Callable[[str], Awaitable[None]]
+CollectCallback = Callable[[], Awaitable[int]]
 
 
 def _shorten(text: str, limit: int) -> str:
@@ -142,6 +143,7 @@ class DigestScheduler:
         digest_time: dtime,
         summary_chars: int = DEFAULT_SUMMARY_CHARS,
         send_empty: bool = False,
+        collect: Optional[CollectCallback] = None,
     ) -> None:
         """Initialize the scheduler.
 
@@ -149,9 +151,10 @@ class DigestScheduler:
             db: Database used to read pending articles and store state.
             send: Async callback that delivers one formatted message.
             timezone: Timezone used to interpret ``digest_time``.
-            digest_time: Local wall-clock time to send the digest.
+            digest_time: Local wall-clock time to fetch sources and send.
             summary_chars: Maximum summary length per entry.
             send_empty: Whether to send a digest for feeds with no new items.
+            collect: Async callback that fetches all sources into the queue.
         """
         self.db = db
         self.send = send
@@ -159,6 +162,7 @@ class DigestScheduler:
         self.digest_time = digest_time
         self.summary_chars = summary_chars
         self.send_empty = send_empty
+        self.collect = collect
         self.next_run: Optional[datetime] = None
         self._lock = asyncio.Lock()
 
@@ -189,7 +193,7 @@ class DigestScheduler:
             )
             await self._sleep_until(target)
             try:
-                await self.send_digest()
+                await self.run_digest()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -228,9 +232,30 @@ class DigestScheduler:
         )
         if now >= scheduled:
             logger.warning(
-                "Missed digest for %s (last sent %s); sending now", today, last
+                "Missed digest for %s (last sent %s); running now", today, last
             )
-            await self.send_digest()
+            await self.run_digest()
+
+    async def run_digest(self, force: bool = False) -> tuple[int, int, int]:
+        """Fetch every source, then send the digest from the queue.
+
+        Args:
+            force: Send even when nothing new arrived (used by /digest_now).
+
+        Returns:
+            Tuple of (articles fetched, feeds sent, articles sent).
+        """
+        fetched = 0
+        if self.collect is not None:
+            try:
+                fetched = await self.collect()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Source fetch failed; sending queued items")
+
+        feeds_sent, articles_sent = await self.send_digest(force=force)
+        return (fetched, feeds_sent, articles_sent)
 
     async def send_digest(self, force: bool = False) -> tuple[int, int]:
         """Send every pending article grouped by feed.

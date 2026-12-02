@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 
 from database import Database
 from digest import DEFAULT_SUMMARY_CHARS, DigestScheduler
-from rss_monitor import RSSMonitor
+from rss_monitor import FeedCollector
 from telegram_bot import build_application, send_digest_message
 
 logger = logging.getLogger(__name__)
@@ -57,9 +57,8 @@ def load_config() -> dict:
 
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     admin_raw = os.getenv("TELEGRAM_ADMIN_ID")
-    interval_raw = os.getenv("POLLING_INTERVAL_MINUTES", "15")
     db_path = os.getenv("DATABASE_PATH", "data/rss_bot.db")
-    digest_time_raw = os.getenv("DAILY_DIGEST_TIME", "08:00")
+    digest_time_raw = os.getenv("DAILY_DIGEST_TIME", "07:00")
     tz_name = os.getenv("TIMEZONE", "Asia/Jakarta")
     summary_raw = os.getenv("SUMMARY_MAX_CHARS", str(DEFAULT_SUMMARY_CHARS))
     send_empty_raw = os.getenv("SEND_EMPTY_DIGEST", "false")
@@ -76,12 +75,6 @@ def load_config() -> dict:
         admin_id = int(admin_raw)
     except ValueError:
         logger.error("TELEGRAM_ADMIN_ID must be an integer")
-        sys.exit(1)
-
-    try:
-        interval = int(interval_raw)
-    except ValueError:
-        logger.error("POLLING_INTERVAL_MINUTES must be an integer")
         sys.exit(1)
 
     try:
@@ -108,7 +101,6 @@ def load_config() -> dict:
     return {
         "token": token,
         "admin_id": admin_id,
-        "interval": interval,
         "db_path": db_path,
         "digest_time": _parse_digest_time(digest_time_raw),
         "timezone": tz,
@@ -130,6 +122,10 @@ async def run() -> None:
     async def deliver(text: str) -> None:
         await send_digest_message(application, config["admin_id"], text)
 
+    collector = FeedCollector(
+        db=db, first_run_max_items=config["first_run_max_items"]
+    )
+
     scheduler = DigestScheduler(
         db=db,
         send=deliver,
@@ -137,35 +133,23 @@ async def run() -> None:
         digest_time=config["digest_time"],
         summary_chars=config["summary_chars"],
         send_empty=config["send_empty"],
+        collect=collector.collect,
     )
     application.bot_data["scheduler"] = scheduler
-
-    monitor = RSSMonitor(
-        db=db,
-        interval_minutes=config["interval"],
-        first_run_max_items=config["first_run_max_items"],
-    )
 
     await application.initialize()
     await application.start()
     if application.updater is not None:
         await application.updater.start_polling()
 
-    # Collect once before scheduling so a restart can still deliver today's
-    # digest, then keep polling on the configured interval.
-    try:
-        await monitor.poll_once()
-    except Exception:
-        logger.exception("Initial poll failed; continuing")
-
+    # Nothing is fetched during the day: each digest run fetches every source
+    # once and sends the new items immediately. A digest missed while the bot
+    # was down is run as soon as it starts.
     try:
         await scheduler.catch_up_if_due()
     except Exception:
         logger.exception("Digest catch-up failed; continuing")
 
-    monitor_task = asyncio.create_task(
-        monitor.run_forever(first_poll=False), name="rss-monitor"
-    )
     digest_task = asyncio.create_task(
         scheduler.run_forever(), name="digest-scheduler"
     )
@@ -191,19 +175,16 @@ async def run() -> None:
     try:
         await stop_event.wait()
     finally:
-        await _shutdown(application, monitor_task, digest_task)
+        await _shutdown(application, digest_task)
 
 
-async def _shutdown(
-    application, monitor_task: asyncio.Task, digest_task: asyncio.Task
-) -> None:
-    """Cancel background tasks and stop the Telegram application cleanly."""
-    for task in (monitor_task, digest_task):
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+async def _shutdown(application, digest_task: asyncio.Task) -> None:
+    """Cancel the digest task and stop the Telegram application cleanly."""
+    digest_task.cancel()
+    try:
+        await digest_task
+    except asyncio.CancelledError:
+        pass
 
     if application.updater is not None and application.updater.running:
         await application.updater.stop()

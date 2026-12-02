@@ -253,6 +253,49 @@ class SchedulerTests(TempDatabaseTestCase):
         self.assertGreater(target, now)
         self.assertLessEqual(target - now, timedelta(days=1))
 
+    def test_run_digest_fetches_before_sending(self) -> None:
+        feed_id = self.add_feed()
+        sent: list[str] = []
+
+        async def collect() -> int:
+            self.queue_article(feed_id, 0)
+            return 1
+
+        scheduler = DigestScheduler(
+            db=self.db,
+            send=lambda text: _collect(sent, text),
+            timezone=TZ,
+            digest_time=dtime(7, 0),
+            summary_chars=220,
+            collect=collect,
+        )
+        fetched, feeds_sent, articles_sent = asyncio.run(scheduler.run_digest())
+
+        self.assertEqual((fetched, feeds_sent, articles_sent), (1, 1, 1))
+        self.assertIn("Article 0", sent[0])
+        self.assertEqual(self.db.count_pending(), 0)
+
+    def test_run_digest_still_sends_when_fetch_fails(self) -> None:
+        feed_id = self.add_feed()
+        self.queue_article(feed_id, 0)
+        sent: list[str] = []
+
+        async def collect() -> int:
+            raise RuntimeError("network down")
+
+        scheduler = DigestScheduler(
+            db=self.db,
+            send=lambda text: _collect(sent, text),
+            timezone=TZ,
+            digest_time=dtime(7, 0),
+            summary_chars=220,
+            collect=collect,
+        )
+        fetched, _, articles_sent = asyncio.run(scheduler.run_digest())
+
+        self.assertEqual((fetched, articles_sent), (0, 1))
+        self.assertEqual(len(sent), 1)
+
 
 async def _collect(sent: list[str], text: str) -> None:
     sent.append(text)
@@ -283,10 +326,10 @@ class MonitorTests(TempDatabaseTestCase):
         original = rss_module.parse_feed
         rss_module.parse_feed = lambda url: fake
         try:
-            monitor = rss_module.RSSMonitor(
-                self.db, 15, first_run_max_items=first_run_max_items
+            collector = rss_module.FeedCollector(
+                self.db, first_run_max_items=first_run_max_items
             )
-            return asyncio.run(monitor.poll_once())
+            return asyncio.run(collector.collect())
         finally:
             rss_module.parse_feed = original
 

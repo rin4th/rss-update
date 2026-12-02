@@ -183,14 +183,15 @@ async def cmd_digest_now(
         await message.reply_text("Digest scheduler is not ready yet.")
         return
 
-    status = await message.reply_text("Building digest...")
-    feeds_sent, articles_sent = await scheduler.send_digest(force=True)
+    status = await message.reply_text("Fetching sources and building digest...")
+    fetched, feeds_sent, articles_sent = await scheduler.run_digest(force=True)
     if articles_sent:
         summary = (
-            f"Digest sent: {articles_sent} item(s) from {feeds_sent} feed(s)."
+            f"Digest sent: {articles_sent} item(s) from {feeds_sent} feed(s) "
+            f"({fetched} fetched)."
         )
     else:
-        summary = "Nothing new to send right now."
+        summary = f"Nothing new to send right now ({fetched} fetched)."
     await status.edit_text(summary)
 
 
