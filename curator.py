@@ -10,6 +10,8 @@ from typing import Optional, Sequence
 
 import httpx
 
+from taxonomy import describe
+
 logger = logging.getLogger(__name__)
 
 MAX_ITEMS_PER_CALL = 120
@@ -294,9 +296,11 @@ class Curator:
         for position, row in enumerate(rows, 1):
             source = str(row["feed_title"] or "unknown")
             if source not in sources:
+                category = str(row["feed_category"] or "")
                 sources[source] = {
                     "source": source,
-                    "category": str(row["feed_category"] or ""),
+                    "category": category,
+                    "category_note": describe(category),
                     "instructions": str(row["feed_prompt"] or ""),
                 }
             items.append(

@@ -36,6 +36,7 @@ A Python bot that fetches your RSS feeds once a day at a fixed local time, has a
 ├── login.py            # One-time interactive Telegram login
 ├── digest.py           # Digest rendering and daily scheduler
 ├── curator.py          # AI selection and summarization
+├── taxonomy.py         # Source categories (validated, shown in /help)
 ├── telegram_bot.py     # Command handlers and message delivery
 ├── tests/              # Unit tests (stdlib unittest)
 ├── requirements.txt
@@ -162,6 +163,21 @@ All commands require that you are the configured `TELEGRAM_ADMIN_ID`.
 | `/status` | Pending item count, last digest date and next digest time |
 
 When you add a feed, the bot fetches and parses it before saving so invalid URLs are rejected immediately.
+
+### Categories
+
+Categories are optional, but they are validated: `/add_feed` and `/set_category` reject anything not in this list, and `/help` prints the same table.
+
+| Category | Use for |
+| --- | --- |
+| `news` | general security press: incidents, breaches and attacks in the news |
+| `vulnerability` | advisories, CVE feeds and patch notes |
+| `breach` | leak-site and ransomware victim trackers |
+| `malware` | malware families, campaigns and technical analyses |
+| `threat-intel` | vendor threat-intelligence reports and aggregators |
+| `vendor` | product bulletins and changelogs; kept only when a CVE or incident is involved |
+
+The description is passed to the model with each source, so `vendor` is treated more skeptically than `vulnerability`. Leaving the category out is allowed and simply passes no hint.
 
 ## How it works
 

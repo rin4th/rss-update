@@ -186,6 +186,7 @@ class CurateTests(unittest.TestCase):
             if source["source"] == "The Hacker News"
         )
         self.assertEqual(hacker_news["category"], "vulnerability")
+        self.assertIn("CVE feeds", hacker_news["category_note"])
         self.assertEqual(hacker_news["instructions"], "skip vendor posts")
         self.assertEqual(
             [item["source"] for item in user["items"]],

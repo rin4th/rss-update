@@ -19,6 +19,7 @@ from telegram.ext import (
 
 from database import Database
 from rss_monitor import get_feed_title, parse_feed
+from taxonomy import CATEGORIES, describe, help_lines, is_valid, normalize
 from telegram_source import channel_username, fetch_channel
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,9 @@ HELP_MESSAGE = (
     "/set_category <FEED_ID> <name> - Set a feed's category\n"
     "/set_prompt <FEED_ID> <text> - Instruction for the AI curator\n"
     "/digest_now - Fetch sources and send the digest immediately\n"
-    "/status - Show pending items and the next digest time"
+    "/status - Show pending items and the next digest time\n\n"
+    "Categories (optional, calibrates the AI):\n"
+    + "\n".join(f"  {line}" for line in help_lines())
 )
 
 
@@ -69,6 +72,15 @@ def admin_only(
         await handler(update, context)
 
     return wrapper
+
+
+def _unknown_category(raw: str) -> str:
+    """Build the reply shown when a category is not in the taxonomy."""
+    lines = "\n".join(f"  {line}" for line in help_lines())
+    return (
+        f"Unknown category '{raw}'. Available categories:\n{lines}\n"
+        "Leave it empty to skip."
+    )
 
 
 @admin_only
@@ -103,7 +115,10 @@ async def cmd_add_feed(
         return
 
     url = context.args[0].strip()
-    category = " ".join(context.args[1:]).strip()
+    category = normalize(" ".join(context.args[1:]))
+    if not is_valid(category):
+        await message.reply_text(_unknown_category(category))
+        return
     db: Database = context.application.bot_data["db"]
 
     parsed = await _parse_feed_async(url)
@@ -151,7 +166,10 @@ async def cmd_add_channel(
     if not username:
         await message.reply_text("Could not parse that channel name.")
         return
-    category = " ".join(args[1:]).strip()
+    category = normalize(" ".join(args[1:]))
+    if not is_valid(category):
+        await message.reply_text(_unknown_category(category))
+        return
     db: Database = context.application.bot_data["db"]
     user_session = context.application.bot_data.get("user_session")
 
@@ -288,7 +306,10 @@ async def cmd_set_category(
         await message.reply_text("Feed id must be an integer.")
         return
 
-    category = " ".join(args[1:]).strip()
+    category = normalize(" ".join(args[1:]))
+    if not is_valid(category):
+        await message.reply_text(_unknown_category(category))
+        return
     db: Database = context.application.bot_data["db"]
     if db.set_feed_profile(feed_id, category=category):
         await message.reply_text(
