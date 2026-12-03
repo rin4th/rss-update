@@ -138,6 +138,14 @@ class FormattingTests(unittest.TestCase):
         text = build_curated_pages(curation, [make_row(0)], 320)[0]
         self.assertIn("1. \U0001f534 <b>", text)
 
+    def test_cve_items_are_labelled(self) -> None:
+        curation = Curation(
+            intro="", items=[CuratedItem(1, "AI one.", "high", "cve")]
+        )
+        text = build_curated_pages(curation, [make_row(0)], 320)[0]
+        self.assertIn("Example Feed \u00b7 CVE", text)
+        self.assertNotIn("\u00b7 News", text)
+
 
 class DatabaseTests(TempDatabaseTestCase):
     def test_pending_queue_and_mark_notified(self) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
@@ -16,24 +17,30 @@ MAX_ITEMS_IN_DIGEST = 12
 MAX_INPUT_SUMMARY = 400
 MAX_OUTPUT_SUMMARY = 600
 IMPORTANCE_LEVELS = {"critical", "high", "normal"}
+ITEM_KINDS = {"news", "cve"}
+
+CVE_ID = re.compile(r"\bCVE-\d{4}-\d{4,}\b", re.IGNORECASE)
 
 SYSTEM_PROMPT = (
     "You are the editor of a daily security briefing for an experienced "
     "security engineer. You receive items from many sources at once.\n\n"
-    "Keep only what is worth their time, then rank what you keep by importance:\n"
-    "- actively exploited vulnerabilities and critical or high-severity CVEs "
-    "with technical detail or a public exploit\n"
-    "- significant breaches, ransomware victims, and data leaks with real impact\n"
-    "- malware campaigns, threat actor activity, and notable defender or attacker "
-    "tooling\n"
-    "- research with demonstrated real-world impact\n\n"
-    "Drop:\n"
-    "- personal blog posts and opinion or analysis pieces with no new facts\n"
-    "- vendor marketing, product announcements, and API or changelog updates\n"
-    "- platform release notes, including bug bounty platform feature and policy "
-    "updates\n"
-    "- event, webinar, and conference announcements\n"
-    "- sponsored content, listicles, and low-severity CVEs with no exploitation\n\n"
+    "The briefing contains exactly two kinds of items:\n"
+    "1. news - incidents and threat activity: breaches, ransomware victims, "
+    "data leaks, malware campaigns, active exploitation, attacks in progress, "
+    "regulatory or legal actions with a security impact.\n"
+    "2. cve - newly published CVE entries: a CVE id with severity and affected "
+    "software, ideally with exploitation status or a public exploit.\n\n"
+    "Everything else must be dropped, including: personal blog posts and "
+    "opinion or analysis without a concrete incident, tool and defense product "
+    "releases, research that describes no real-world case, vendor marketing, "
+    "product announcements, API or changelog updates, platform release notes "
+    "(including bug bounty platform feature and policy changes), funding and "
+    "business news, events, webinars, podcasts, listicles, and low-severity "
+    "CVEs without exploitation.\n\n"
+    "A news item must report something that happened. A cve item must contain a "
+    "CVE identifier; if you cannot see one, do not label it cve. Write each "
+    "summary as a self-contained description: never mention item numbers, ids, "
+    "or other sources inside a summary.\n\n"
     "If several items cover the same story, keep only the most complete one and "
     "drop the rest. Order the kept items from most to least important, and never "
     "exceed the max_items value. Never invent items or ids; only use ids that "
@@ -48,6 +55,7 @@ class CuratedItem:
     index: int
     summary: str
     importance: str = "normal"
+    kind: str = "news"
 
 
 @dataclass
@@ -167,7 +175,7 @@ class Curator:
         for attempt in (1, 2):
             try:
                 body = await self._post(payload)
-                curation = self._parse(body, len(selected))
+                curation = self._parse(body, selected)
                 if curation is not None:
                     return curation
             except Exception as exc:  # network, HTTP status, decoding
@@ -205,6 +213,7 @@ class Curator:
                 "items": [
                     {
                         "id": 1,
+                        "kind": "news | cve",
                         "importance": "critical | high | normal",
                         "summary": "1-2 sentence factual summary",
                     }
@@ -238,7 +247,7 @@ class Curator:
             )
         return response.text
 
-    def _parse(self, body: str, item_count: int) -> Optional[Curation]:
+    def _parse(self, body: str, rows: Sequence) -> Optional[Curation]:
         content = _strip_fences(extract_content(body))
         if not content:
             return None
@@ -250,6 +259,7 @@ class Curator:
         if not isinstance(data, dict):
             return None
 
+        item_count = len(rows)
         intro = data.get("intro")
         if not isinstance(intro, str):
             intro = ""
@@ -277,6 +287,20 @@ class Curator:
                 continue
             if not isinstance(summary, str) or not summary.strip():
                 continue
+
+            kind = str(entry.get("kind") or "news").lower()
+            if kind not in ITEM_KINDS:
+                kind = "news"
+            if kind == "cve":
+                row = rows[index - 1]
+                haystack = f'{row["title"]} {row["summary"]}'
+                if not CVE_ID.search(haystack):
+                    logger.debug(
+                        "Dropping cve item without a CVE id: %s",
+                        row["title"],
+                    )
+                    continue
+
             importance = str(entry.get("importance") or "normal").lower()
             if importance not in IMPORTANCE_LEVELS:
                 importance = "normal"
@@ -286,6 +310,7 @@ class Curator:
                     index=index,
                     summary=" ".join(summary.split())[:MAX_OUTPUT_SUMMARY],
                     importance=importance,
+                    kind=kind,
                 )
             )
 

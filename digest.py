@@ -159,7 +159,15 @@ def _format_curated_item(
     else:
         heading = f"{index}. {marker}<b>{title_html}</b>"
 
-    meta = " \u00b7 ".join(part for part in (published, source) if part)
+    meta = " \u00b7 ".join(
+        part
+        for part in (
+            published,
+            source,
+            "CVE" if item.kind == "cve" else "News",
+        )
+        if part
+    )
     lines = [heading]
     if meta:
         lines.append(html.escape(meta, quote=False))

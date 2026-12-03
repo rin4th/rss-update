@@ -185,6 +185,50 @@ class CurateTests(unittest.TestCase):
             ["The Hacker News", "The Hacker News", "BleepingComputer"],
         )
 
+    def test_cve_items_require_a_cve_id_in_the_source_text(self) -> None:
+        content = json.dumps(
+            {
+                "intro": "",
+                "items": [
+                    {"id": 1, "kind": "cve", "summary": "has an id"},
+                    {"id": 2, "kind": "cve", "summary": "no id here"},
+                ],
+            }
+        )
+        rows = [
+            row(1, title="CVE-2026-12345 - RCE in Widget", summary="critical"),
+            row(2, title="Widget has a flaw", summary="no identifier"),
+        ]
+        result = asyncio.run(FakeCurator(body_for(content)).curate(rows))
+
+        assert result is not None
+        self.assertEqual([item.index for item in result.items], [1])
+        self.assertEqual(result.items[0].kind, "cve")
+
+    def test_kind_defaults_to_news(self) -> None:
+        content = json.dumps(
+            {"intro": "", "items": [{"id": 1, "summary": "no kind field"}]}
+        )
+        result = asyncio.run(FakeCurator(body_for(content)).curate([row(1)]))
+        assert result is not None
+        self.assertEqual(result.items[0].kind, "news")
+
+    def test_unknown_kind_falls_back_to_news(self) -> None:
+        content = json.dumps(
+            {"intro": "", "items": [{"id": 1, "kind": "tooling", "summary": "x"}]}
+        )
+        result = asyncio.run(FakeCurator(body_for(content)).curate([row(1)]))
+        assert result is not None
+        self.assertEqual(result.items[0].kind, "news")
+
+    def test_payload_requests_kind(self) -> None:
+        curator = FakeCurator(body_for('{"intro": "", "items": []}'))
+        asyncio.run(curator.curate([row(1)]))
+        user = json.loads(curator.last_payload["messages"][1]["content"])
+        fields = user["output_format"]["items"][0]
+        self.assertIn("kind", fields)
+        self.assertIn("importance", fields)
+
     def test_empty_rows_skip_the_call(self) -> None:
         curator = FakeCurator(body_for('{"items": []}'))
         self.assertIsNone(asyncio.run(curator.curate([])))

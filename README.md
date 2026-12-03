@@ -6,7 +6,7 @@ A Python bot that fetches your RSS feeds once a day at a fixed local time, has a
 
 - One fetch per day for RSS: at `DAILY_DIGEST_TIME` the bot pulls every feed, then sends the digest
 - Telegram channel sources: public channels are fetched quietly every `TELEGRAM_FETCH_INTERVAL_MINUTES` because their preview only keeps ~20 posts; delivery is still the daily digest
-- AI curation across all sources: one call ranks the day's items by importance, keeps the most relevant `MAX_DIGEST_ITEMS`, merges duplicate stories, and drops personal blogs, opinion, marketing, product/API changelogs and platform release notes
+- AI curation across all sources: one call keeps only two kinds of items — security news and newly published CVEs — ranks them by importance, merges duplicate stories, and drops blogs, opinion, marketing, tool releases, product/API changelogs and platform release notes
 - Per-source `category` and free-text `prompt` give the model context about each source
 - Deterministic fallback: if the model is unreachable, the digest still goes out with plain previews
 - Short summaries and link previews disabled
@@ -177,7 +177,8 @@ At `DAILY_DIGEST_TIME` in `TIMEZONE` the scheduler:
 
 Curation details:
 
-- The default policy is strict: keep actively exploited flaws, critical/high-severity CVEs, breaches with real impact, malware campaigns and notable tooling; drop personal blogs, opinion, marketing, API/changelog updates, platform release notes, events and low-severity CVEs without exploitation.
+- The briefing accepts exactly two kinds of items: `news` (breaches, ransomware, data leaks, malware campaigns, active exploitation, attacks, regulatory actions with security impact) and `cve` (a published CVE id with severity and affected software). Everything else is dropped: personal blogs, opinion, tool and product releases, research without a real case, funding, events, platform/API changelogs and low-severity CVEs without exploitation.
+- Every kept item is labelled `News` or `CVE` next to its source. A `cve` item is only accepted if the source text actually contains a CVE identifier, so the model cannot invent one.
 - Because the call sees every source at once, the same story reported by three sources appears once, taken from the version with the most detail.
 - A feed's `prompt` is appended to that policy, so `/set_prompt 2 skip anything about crypto` narrows one source without touching the others.
 - `critical` and `high` items get a 🔴/🟠 marker in front of the title; the list is already ordered by importance.
