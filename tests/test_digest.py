@@ -547,6 +547,54 @@ class ChannelCollectTests(TempDatabaseTestCase):
         assert feed is not None
         self.assertIsNotNone(feed["last_fetch_at"])
 
+    def test_user_session_channel_uses_cursor(self) -> None:
+        import rss_monitor as rss_module
+
+        feed_id = self.db.add_feed(
+            "https://t.me/privatechan", "Private", kind="telegram_user"
+        )
+        assert feed_id is not None
+        seen: dict = {}
+
+        class FakeSession:
+            async def fetch_posts(self, url, min_id=0):
+                seen["min_id"] = min_id
+                posts = [
+                    ChannelPost(
+                        f"privatechan/{i}",
+                        f"https://t.me/privatechan/{i}",
+                        f"Post {i}",
+                        f"Body {i}",
+                        "Dec 02, 2026",
+                    )
+                    for i in (101, 102)
+                ]
+                return "Private", posts, 102
+
+        collector = rss_module.FeedCollector(
+            self.db,
+            first_run_max_items=10,
+            user_session=FakeSession(),  # type: ignore[arg-type]
+        )
+        queued = asyncio.run(collector.collect())
+
+        self.assertEqual(queued, 2)
+        self.assertEqual(seen["min_id"], 0)
+        feed = self.db.get_feed(feed_id)
+        assert feed is not None
+        self.assertEqual(feed["last_message_id"], 102)
+
+        # The next run resumes from the stored cursor.
+        self.assertEqual(asyncio.run(collector.collect()), 0)
+        self.assertEqual(seen["min_id"], 102)
+
+    def test_user_channel_without_session_is_skipped(self) -> None:
+        import rss_monitor as rss_module
+
+        self.db.add_feed("https://t.me/x", "X", kind="telegram_user")
+        collector = rss_module.FeedCollector(self.db)
+        self.assertEqual(asyncio.run(collector.collect()), 0)
+
 
 class LinkPreviewTests(unittest.TestCase):
     def test_send_disables_link_previews(self) -> None:

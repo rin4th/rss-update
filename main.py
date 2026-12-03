@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 from datetime import time as dtime
+from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -18,6 +19,7 @@ from curator import Curator
 from digest import DEFAULT_SUMMARY_CHARS, DigestScheduler
 from rss_monitor import FeedCollector
 from telegram_bot import build_application, send_digest_message
+from telegram_user import UserSession
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +75,12 @@ def load_config() -> dict:
     ai_timeout_raw = os.getenv("AI_TIMEOUT_SECONDS", "60")
     channel_interval_raw = os.getenv("TELEGRAM_FETCH_INTERVAL_MINUTES", "120")
     channel_check_raw = os.getenv("TELEGRAM_CHECK_MINUTES", "15")
+    tg_api_id_raw = os.getenv("TELEGRAM_API_ID", "")
+    tg_api_hash = os.getenv("TELEGRAM_API_HASH", "")
+    tg_session = os.getenv("TELEGRAM_SESSION", "")
+    tg_session_file = os.getenv(
+        "TELEGRAM_SESSION_FILE", "data/telegram_session.txt"
+    )
 
     if not token:
         logger.error("TELEGRAM_BOT_TOKEN is required")
@@ -124,6 +132,14 @@ def load_config() -> dict:
         )
         sys.exit(1)
 
+    tg_api_id = 0
+    if tg_api_id_raw.strip():
+        try:
+            tg_api_id = int(tg_api_id_raw)
+        except ValueError:
+            logger.error("TELEGRAM_API_ID must be an integer")
+            sys.exit(1)
+
     ai_enabled = ai_enabled_raw.strip().lower() in {"1", "true", "yes", "on"}
     if ai_enabled and not ai_key:
         logger.warning(
@@ -156,7 +172,23 @@ def load_config() -> dict:
         },
         "channel_interval": channel_interval,
         "channel_check": channel_check,
+        "telegram": {
+            "api_id": tg_api_id,
+            "api_hash": tg_api_hash,
+            "session": tg_session,
+            "session_file": tg_session_file,
+        },
     }
+
+
+def _load_user_session(tg: dict) -> str:
+    """Return the session string from the environment or a session file."""
+    if tg["session"].strip():
+        return tg["session"].strip()
+    path = Path(tg["session_file"])
+    if path.is_file():
+        return path.read_text(encoding="utf-8").strip()
+    return ""
 
 
 async def run() -> None:
@@ -171,8 +203,21 @@ async def run() -> None:
     async def deliver(text: str) -> None:
         await send_digest_message(application, config["admin_id"], text)
 
+    tg = config["telegram"]
+    session_string = _load_user_session(tg)
+    user_session: Optional[UserSession] = None
+    if session_string and tg["api_id"] and tg["api_hash"]:
+        user_session = UserSession(tg["api_id"], tg["api_hash"], session_string)
+        logger.info("Telegram user session configured for channel sources")
+    elif session_string:
+        logger.warning(
+            "A Telegram session is present but TELEGRAM_API_ID/HASH are missing"
+        )
+
     collector = FeedCollector(
-        db=db, first_run_max_items=config["first_run_max_items"]
+        db=db,
+        first_run_max_items=config["first_run_max_items"],
+        user_session=user_session,
     )
 
     curator: Optional[Curator] = None
@@ -201,6 +246,7 @@ async def run() -> None:
     )
     application.bot_data["scheduler"] = scheduler
     application.bot_data["telegram_interval_minutes"] = config["channel_interval"]
+    application.bot_data["user_session"] = user_session
 
     await application.initialize()
     await application.start()
@@ -244,7 +290,7 @@ async def run() -> None:
     try:
         await stop_event.wait()
     finally:
-        await _shutdown(application, digest_task, poller_task)
+        await _shutdown(application, digest_task, poller_task, user_session)
 
 
 async def _channel_poller(collector: FeedCollector, check_seconds: int) -> None:
@@ -264,7 +310,10 @@ async def _channel_poller(collector: FeedCollector, check_seconds: int) -> None:
 
 
 async def _shutdown(
-    application, digest_task: asyncio.Task, poller_task: asyncio.Task
+    application,
+    digest_task: asyncio.Task,
+    poller_task: asyncio.Task,
+    user_session: Optional[UserSession] = None,
 ) -> None:
     """Cancel background tasks and stop the Telegram application cleanly."""
     for task in (digest_task, poller_task):
@@ -273,6 +322,12 @@ async def _shutdown(
             await task
         except asyncio.CancelledError:
             pass
+
+    if user_session is not None:
+        try:
+            await user_session.close()
+        except Exception:
+            logger.exception("Failed to close the user session")
 
     if application.updater is not None and application.updater.running:
         await application.updater.stop()

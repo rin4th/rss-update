@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS feeds (
     kind TEXT DEFAULT 'rss',
     interval_minutes INTEGER,
     last_fetch_at TIMESTAMP,
+    last_message_id INTEGER DEFAULT 0,
     added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     active BOOLEAN DEFAULT 1
 );
@@ -142,6 +143,7 @@ class Database:
             ("kind", "TEXT DEFAULT 'rss'"),
             ("interval_minutes", "INTEGER"),
             ("last_fetch_at", "TIMESTAMP"),
+            ("last_message_id", "INTEGER DEFAULT 0"),
         ):
             if name not in existing:
                 conn.execute(f"ALTER TABLE feeds ADD COLUMN {name} {ddl}")
@@ -203,7 +205,7 @@ class Database:
         """
         query = (
             "SELECT id, url, title, category, prompt, kind, interval_minutes, "
-            "last_fetch_at, added_at, active FROM feeds"
+            "last_fetch_at, last_message_id, added_at, active FROM feeds"
         )
         if active_only:
             query += " WHERE active = 1"
@@ -216,10 +218,18 @@ class Database:
         with self._connect() as conn:
             return conn.execute(
                 "SELECT id, url, title, category, prompt, kind, "
-                "interval_minutes, last_fetch_at, added_at, active "
-                "FROM feeds WHERE id = ?",
+                "interval_minutes, last_fetch_at, last_message_id, added_at, "
+                "active FROM feeds WHERE id = ?",
                 (feed_id,),
             ).fetchone()
+
+    def set_feed_cursor(self, feed_id: int, message_id: int) -> None:
+        """Record the highest channel message id already collected."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE feeds SET last_message_id = ? WHERE id = ?",
+                (int(message_id), feed_id),
+            )
 
     def mark_feed_fetched(self, feed_id: int) -> None:
         """Record that a source was fetched, for interval-based scheduling."""

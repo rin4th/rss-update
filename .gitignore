@@ -9,6 +9,10 @@
 *.sqlite3
 data/
 
+# Telegram user session (full account credential)
+telegram_session.txt
+*.session
+
 # Python
 __pycache__/
 *.py[cod]

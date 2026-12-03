@@ -32,6 +32,8 @@ A Python bot that fetches your RSS feeds once a day at a fixed local time, has a
 ├── database.py         # SQLite schema, migrations and CRUD
 ├── rss_monitor.py      # Source fetching and article collection
 ├── telegram_source.py  # Public Telegram channel preview parser
+├── telegram_user.py    # MTProto user-session channel reader
+├── login.py            # One-time interactive Telegram login
 ├── digest.py           # Digest rendering and daily scheduler
 ├── curator.py          # AI selection and summarization
 ├── telegram_bot.py     # Command handlers and message delivery
@@ -83,6 +85,10 @@ DATABASE_PATH=data/rss_bot.db
 | `FIRST_RUN_MAX_ITEMS` | Items queued on a source's first fetch (default 10, `0` = all) |
 | `TELEGRAM_FETCH_INTERVAL_MINUTES` | How often Telegram channels are fetched in the background (default 120) |
 | `TELEGRAM_CHECK_MINUTES` | How often the poller wakes up to look for due channels (default 15) |
+| `TELEGRAM_API_ID` | API id from my.telegram.org — enables the user-session reader |
+| `TELEGRAM_API_HASH` | API hash from my.telegram.org |
+| `TELEGRAM_SESSION` | Session string; alternatively use `TELEGRAM_SESSION_FILE` |
+| `TELEGRAM_SESSION_FILE` | Path to the session file (default `data/telegram_session.txt`) |
 | `DATABASE_PATH` | SQLite file path. In Docker this is set to `/app/data/rss_bot.db` |
 
 ## Running locally
@@ -110,6 +116,29 @@ To stop:
 ```
 docker compose down
 ```
+
+## Telegram channels
+
+There are two ways to read a channel:
+
+1. **User session (recommended).** An MTProto session for a real account reads channel history directly, keeping a per-channel message cursor. No 20-post window, and private channels the account belongs to work. Channels are fetched once as part of the digest.
+2. **Public preview (no credentials).** Scrapes `t.me/s/<name>`, limited to the last ~20 posts, so it needs its own background cadence. Used automatically when no session is configured.
+
+### Creating the session
+
+1. Get `api_id` and `api_hash` from https://my.telegram.org/apps.
+2. Run the login helper; it asks for the phone number, the code Telegram sends, and the 2FA password if set:
+   ```
+   docker compose run --rm rss-bot python login.py
+   ```
+   or `python login.py` in a virtualenv.
+3. It writes `data/telegram_session.txt` with mode 600. Alternatively copy the string into `TELEGRAM_SESSION`.
+4. Set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` in `.env` and restart.
+5. `/add_channel @name` now stores the source as `telegram_user`.
+
+### Security
+
+The session string is the account, not a scoped token: whoever has it can read every chat the account is in and act as that user. Use a separate account that only joins the channels you want, keep `data/telegram_session.txt` out of git (it is ignored), and log out that session from Telegram settings if it ever leaks. The code only calls `get_messages` and never sends anything as you.
 
 ## Bot commands
 
@@ -163,8 +192,8 @@ Delivery details:
 
 Telegram channel limits:
 
-- Only public channels with an open web preview (`t.me/s/<name>`) can be read. Private channels and channels that disable preview expose no posts at all; `/add_channel` rejects them with that message.
-- The preview holds ~20 posts. A channel posting more than 20 items per `TELEGRAM_FETCH_INTERVAL_MINUTES` will lose the overflow — measured: CyberMonitum posts ~145/day, so a 120-minute cadence is already close to the limit of a 20-post window.
+- With a user session, none of the preview limits apply: history is read through a cursor, so a channel can post hundreds of items and nothing is lost.
+- Without a session, only public channels with an open web preview (`t.me/s/<name>`) can be read, and only their last ~20 posts. A channel posting more than 20 items per `TELEGRAM_FETCH_INTERVAL_MINUTES` loses the overflow (CyberMonitum posts ~145/day, which already strains a 120-minute cadence).
 - Posts have no title, so the first line becomes the headline and the whole post is passed to the model as the summary.
 
 ## Database schema
@@ -181,6 +210,7 @@ Telegram channel limits:
 | kind | TEXT DEFAULT 'rss' |
 | interval_minutes | INTEGER |
 | last_fetch_at | TIMESTAMP |
+| last_message_id | INTEGER DEFAULT 0 |
 | added_at | TIMESTAMP DEFAULT CURRENT_TIMESTAMP |
 | active | BOOLEAN DEFAULT 1 |
 

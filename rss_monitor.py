@@ -14,6 +14,7 @@ import feedparser
 
 from database import Database
 from telegram_source import channel_username, fetch_channel
+from telegram_user import UserSession
 
 logger = logging.getLogger(__name__)
 
@@ -119,17 +120,25 @@ def _entry_link(entry: feedparser.FeedParserDict) -> str:
 class FeedCollector:
     """Fetches every active feed once and queues new articles for the digest."""
 
-    def __init__(self, db: Database, first_run_max_items: int = 10) -> None:
+    def __init__(
+        self,
+        db: Database,
+        first_run_max_items: int = 10,
+        user_session: Optional[UserSession] = None,
+    ) -> None:
         """Initialize the collector.
 
         Args:
             db: Database wrapper used to track feeds and articles.
-            first_run_max_items: On a feed's first fetch, queue at most this
+            first_run_max_items: On a source's first fetch, queue at most this
                 many of its newest items so a new subscription does not flood
                 the next digest with the whole backlog. 0 queues everything.
+            user_session: Optional MTProto session used for channel sources that
+                need full history instead of the public 20-post preview.
         """
         self.db = db
         self.first_run_max_items = max(0, first_run_max_items)
+        self.user_session = user_session
 
     async def collect(self, due_only: bool = False) -> int:
         """Fetch sources and queue new articles.
@@ -157,7 +166,9 @@ class FeedCollector:
         for feed in selected:
             kind = feed["kind"] or "rss"
             try:
-                if kind == "telegram":
+                if kind == "telegram_user":
+                    collected += await self._collect_user_channel(feed)
+                elif kind == "telegram":
                     collected += await self._collect_channel(feed)
                 else:
                     collected += await self._collect_feed(
@@ -191,16 +202,16 @@ class FeedCollector:
             minutes=int(interval)
         )
 
-    async def _collect_channel(self, feed) -> int:
-        """Fetch a public Telegram channel and queue its new posts."""
-        feed_id = int(feed["id"])
-        username = channel_username(feed["url"])
-        title, posts = await asyncio.to_thread(fetch_channel, username)
-        self.db.mark_feed_fetched(feed_id)
+    def _queue_posts(self, feed_id: int, posts) -> tuple[int, int]:
+        """Save channel posts into the digest queue.
 
-        if not posts:
-            return 0
+        Args:
+            feed_id: Owning source id.
+            posts: ChannelPost objects in chronological order.
 
+        Returns:
+            Tuple of (queued, skipped because of the first-run cap).
+        """
         first_run = self.db.count_articles(feed_id) == 0
         cap = self.first_run_max_items
         cutoff = len(posts) - cap if first_run and cap else 0
@@ -225,8 +236,10 @@ class FeedCollector:
                 skipped += 1
                 continue
             collected += 1
+        return collected, skipped
 
-        label = title or f"@{username}"
+    @staticmethod
+    def _log_channel_result(label: str, collected: int, skipped: int) -> None:
         if skipped:
             logger.info(
                 "Channel %s: first fetch, queued newest %d of %d post(s)",
@@ -236,6 +249,44 @@ class FeedCollector:
             )
         elif collected:
             logger.info("Channel %s: %d new post(s) queued", label, collected)
+
+    async def _collect_channel(self, feed) -> int:
+        """Fetch a public channel preview and queue its new posts."""
+        feed_id = int(feed["id"])
+        username = channel_username(feed["url"])
+        title, posts = await asyncio.to_thread(fetch_channel, username)
+        self.db.mark_feed_fetched(feed_id)
+
+        if not posts:
+            return 0
+
+        collected, skipped = self._queue_posts(feed_id, posts)
+        self._log_channel_result(title or f"@{username}", collected, skipped)
+        return collected
+
+    async def _collect_user_channel(self, feed) -> int:
+        """Fetch a channel through the user session using a message cursor."""
+        if self.user_session is None:
+            logger.error(
+                "Source %s needs a Telegram user session; none is configured",
+                feed["url"],
+            )
+            return 0
+
+        feed_id = int(feed["id"])
+        cursor = int(feed["last_message_id"] or 0)
+        title, posts, max_id = await self.user_session.fetch_posts(
+            feed["url"], min_id=cursor
+        )
+        self.db.mark_feed_fetched(feed_id)
+        if max_id > cursor:
+            self.db.set_feed_cursor(feed_id, max_id)
+
+        if not posts:
+            return 0
+
+        collected, skipped = self._queue_posts(feed_id, posts)
+        self._log_channel_result(title, collected, skipped)
         return collected
 
     async def _collect_feed(

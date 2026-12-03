@@ -152,17 +152,43 @@ async def cmd_add_channel(
         await message.reply_text("Could not parse that channel name.")
         return
     category = " ".join(args[1:]).strip()
+    db: Database = context.application.bot_data["db"]
+    user_session = context.application.bot_data.get("user_session")
+
+    if user_session is not None:
+        try:
+            title, _ = await user_session.resolve(args[0])
+        except Exception as exc:
+            await message.reply_text(
+                f"Could not resolve @{username} with your account: {exc}"
+            )
+            return
+        feed_id = db.add_feed(
+            f"https://t.me/{username}",
+            title or f"Telegram: @{username}",
+            kind="telegram_user",
+            interval_minutes=None,
+        )
+        if feed_id is None:
+            await message.reply_text("That channel is already in the list.")
+            return
+        if category:
+            db.set_feed_profile(feed_id, category=category)
+        await message.reply_text(
+            f"Added channel #{feed_id}: {html.escape(title or username, quote=False)}"
+            + (f" [{html.escape(category, quote=False)}]" if category else "")
+            + "\nRead through your account, so there is no 20-post limit."
+        )
+        return
 
     title, posts = await asyncio.to_thread(fetch_channel, username)
     if not posts:
         await message.reply_text(
             f"@{username} exposes no posts. Only public channels with an open "
-            "web preview can be read; private channels and channels that "
-            "disable preview are not supported."
+            "web preview can be read without a Telegram session."
         )
         return
 
-    db: Database = context.application.bot_data["db"]
     interval = int(
         context.application.bot_data.get("telegram_interval_minutes", 120)
     )
