@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS feeds (
     title TEXT,
     category TEXT,
     prompt TEXT,
+    kind TEXT DEFAULT 'rss',
+    interval_minutes INTEGER,
+    last_fetch_at TIMESTAMP,
     added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     active BOOLEAN DEFAULT 1
 );
@@ -133,16 +136,31 @@ class Database:
     def _ensure_feed_columns(conn: sqlite3.Connection) -> None:
         """Add per-source curation columns introduced after the first release."""
         existing = {row["name"] for row in conn.execute("PRAGMA table_info(feeds)")}
-        for name, ddl in (("category", "TEXT"), ("prompt", "TEXT")):
+        for name, ddl in (
+            ("category", "TEXT"),
+            ("prompt", "TEXT"),
+            ("kind", "TEXT DEFAULT 'rss'"),
+            ("interval_minutes", "INTEGER"),
+            ("last_fetch_at", "TIMESTAMP"),
+        ):
             if name not in existing:
                 conn.execute(f"ALTER TABLE feeds ADD COLUMN {name} {ddl}")
 
-    def add_feed(self, url: str, title: Optional[str]) -> Optional[int]:
+    def add_feed(
+        self,
+        url: str,
+        title: Optional[str],
+        kind: str = "rss",
+        interval_minutes: Optional[int] = None,
+    ) -> Optional[int]:
         """Insert a new feed and return its id, or None if it already exists.
 
         Args:
-            url: RSS feed URL.
-            title: Feed title parsed from the RSS document.
+            url: RSS feed URL, or channel URL for Telegram sources.
+            title: Feed title parsed from the source.
+            kind: ``rss`` or ``telegram``.
+            interval_minutes: Background fetch cadence; None means the source is
+                only fetched as part of a digest run.
 
         Returns:
             The new feed id, or None if the URL is already registered.
@@ -150,8 +168,11 @@ class Database:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "INSERT INTO feeds (url, title) VALUES (?, ?)",
-                    (url, title),
+                    """
+                    INSERT INTO feeds (url, title, kind, interval_minutes)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (url, title, kind, interval_minutes),
                 )
                 return cursor.lastrowid
         except sqlite3.IntegrityError:
@@ -180,7 +201,10 @@ class Database:
         Returns:
             List of feed rows ordered by id.
         """
-        query = "SELECT id, url, title, category, prompt, added_at, active FROM feeds"
+        query = (
+            "SELECT id, url, title, category, prompt, kind, interval_minutes, "
+            "last_fetch_at, added_at, active FROM feeds"
+        )
         if active_only:
             query += " WHERE active = 1"
         query += " ORDER BY id"
@@ -191,10 +215,19 @@ class Database:
         """Fetch a single feed row by id."""
         with self._connect() as conn:
             return conn.execute(
-                "SELECT id, url, title, category, prompt, added_at, active "
+                "SELECT id, url, title, category, prompt, kind, "
+                "interval_minutes, last_fetch_at, added_at, active "
                 "FROM feeds WHERE id = ?",
                 (feed_id,),
             ).fetchone()
+
+    def mark_feed_fetched(self, feed_id: int) -> None:
+        """Record that a source was fetched, for interval-based scheduling."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE feeds SET last_fetch_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (feed_id,),
+            )
 
     def set_feed_profile(
         self,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 from functools import wraps
@@ -18,6 +19,7 @@ from telegram.ext import (
 
 from database import Database
 from rss_monitor import get_feed_title, parse_feed
+from telegram_source import channel_username, fetch_channel
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,7 @@ HELP_MESSAGE = (
     "/start - Show welcome message\n"
     "/help - Show this help text\n"
     "/add_feed <RSS_URL> [category] - Add a new RSS feed\n"
+    "/add_channel <@name|t.me/name> [category] - Add a public Telegram channel\n"
     "/list_feeds - List monitored feeds\n"
     "/remove_feed <FEED_ID> - Remove a feed by id\n"
     "/set_category <FEED_ID> <name> - Set a feed's category\n"
@@ -129,6 +132,62 @@ async def cmd_add_feed(
 
 
 @admin_only
+async def cmd_add_channel(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle /add_channel <@name|t.me/name> [category]."""
+    message = update.message
+    if message is None:
+        return
+
+    args = context.args or []
+    if not args:
+        await message.reply_text(
+            "Usage: /add_channel <@name|t.me/name> [category]"
+        )
+        return
+
+    username = channel_username(args[0])
+    if not username:
+        await message.reply_text("Could not parse that channel name.")
+        return
+    category = " ".join(args[1:]).strip()
+
+    title, posts = await asyncio.to_thread(fetch_channel, username)
+    if not posts:
+        await message.reply_text(
+            f"@{username} exposes no posts. Only public channels with an open "
+            "web preview can be read; private channels and channels that "
+            "disable preview are not supported."
+        )
+        return
+
+    db: Database = context.application.bot_data["db"]
+    interval = int(
+        context.application.bot_data.get("telegram_interval_minutes", 120)
+    )
+    feed_id = db.add_feed(
+        f"https://t.me/{username}",
+        title or f"Telegram: @{username}",
+        kind="telegram",
+        interval_minutes=interval,
+    )
+    if feed_id is None:
+        await message.reply_text("That channel is already in the list.")
+        return
+
+    if category:
+        db.set_feed_profile(feed_id, category=category)
+
+    reply = (
+        f"Added channel #{feed_id}: {html.escape(title or username, quote=False)}"
+        + (f" [{html.escape(category, quote=False)}]" if category else "")
+        + f"\nFetched every {interval} min; posts appear in the daily digest."
+    )
+    await message.reply_text(reply)
+
+
+@admin_only
 async def cmd_list_feeds(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
@@ -148,8 +207,9 @@ async def cmd_list_feeds(
     for feed in feeds:
         title = feed["title"] or "(no title)"
         category = feed["category"] or "uncategorised"
+        kind = feed["kind"] or "rss"
         lines.append(
-            f"#{feed['id']} - {title} [{category}]\n  {feed['url']}"
+            f"#{feed['id']} - {title} [{category}] ({kind})\n  {feed['url']}"
         )
         if feed["prompt"]:
             lines.append(f"  prompt: {feed['prompt']}")
@@ -299,8 +359,6 @@ async def cmd_status(
 
 async def _parse_feed_async(url: str):
     """Parse a feed off the event loop to keep the bot responsive."""
-    import asyncio
-
     return await asyncio.to_thread(parse_feed, url)
 
 
@@ -336,6 +394,7 @@ def build_application(
     application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("help", cmd_help))
     application.add_handler(CommandHandler("add_feed", cmd_add_feed))
+    application.add_handler(CommandHandler("add_channel", cmd_add_channel))
     application.add_handler(CommandHandler("list_feeds", cmd_list_feeds))
     application.add_handler(CommandHandler("remove_feed", cmd_remove_feed))
     application.add_handler(CommandHandler("set_category", cmd_set_category))

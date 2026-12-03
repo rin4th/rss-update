@@ -71,6 +71,8 @@ def load_config() -> dict:
     ai_model = os.getenv("AI_MODEL", "ocg/deepseek-v4.1-flash")
     ai_language = os.getenv("AI_LANGUAGE", "English")
     ai_timeout_raw = os.getenv("AI_TIMEOUT_SECONDS", "60")
+    channel_interval_raw = os.getenv("TELEGRAM_FETCH_INTERVAL_MINUTES", "120")
+    channel_check_raw = os.getenv("TELEGRAM_CHECK_MINUTES", "15")
 
     if not token:
         logger.error("TELEGRAM_BOT_TOKEN is required")
@@ -106,6 +108,22 @@ def load_config() -> dict:
         logger.error("AI_TIMEOUT_SECONDS must be a number")
         sys.exit(1)
 
+    try:
+        channel_interval = int(channel_interval_raw)
+        channel_check = int(channel_check_raw)
+    except ValueError:
+        logger.error(
+            "TELEGRAM_FETCH_INTERVAL_MINUTES and TELEGRAM_CHECK_MINUTES "
+            "must be integers"
+        )
+        sys.exit(1)
+    if channel_interval < 15 or channel_check < 1:
+        logger.error(
+            "TELEGRAM_FETCH_INTERVAL_MINUTES must be >= 15 and "
+            "TELEGRAM_CHECK_MINUTES >= 1"
+        )
+        sys.exit(1)
+
     ai_enabled = ai_enabled_raw.strip().lower() in {"1", "true", "yes", "on"}
     if ai_enabled and not ai_key:
         logger.warning(
@@ -136,6 +154,8 @@ def load_config() -> dict:
             "language": ai_language,
             "timeout": ai_timeout,
         },
+        "channel_interval": channel_interval,
+        "channel_check": channel_check,
     }
 
 
@@ -180,6 +200,7 @@ async def run() -> None:
         curate=curator.curate if curator is not None else None,
     )
     application.bot_data["scheduler"] = scheduler
+    application.bot_data["telegram_interval_minutes"] = config["channel_interval"]
 
     await application.initialize()
     await application.start()
@@ -196,6 +217,10 @@ async def run() -> None:
 
     digest_task = asyncio.create_task(
         scheduler.run_forever(), name="digest-scheduler"
+    )
+    poller_task = asyncio.create_task(
+        _channel_poller(collector, config["channel_check"] * 60),
+        name="channel-poller",
     )
 
     stop_event = asyncio.Event()
@@ -219,16 +244,35 @@ async def run() -> None:
     try:
         await stop_event.wait()
     finally:
-        await _shutdown(application, digest_task)
+        await _shutdown(application, digest_task, poller_task)
 
 
-async def _shutdown(application, digest_task: asyncio.Task) -> None:
-    """Cancel the digest task and stop the Telegram application cleanly."""
-    digest_task.cancel()
-    try:
-        await digest_task
-    except asyncio.CancelledError:
-        pass
+async def _channel_poller(collector: FeedCollector, check_seconds: int) -> None:
+    """Quietly fetch interval-based sources (Telegram channels).
+
+    Collection happens in the background because a channel preview only keeps
+    its last ~20 posts; delivery still happens once, in the daily digest.
+    """
+    while True:
+        try:
+            await collector.collect(due_only=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Background source poll failed")
+        await asyncio.sleep(check_seconds)
+
+
+async def _shutdown(
+    application, digest_task: asyncio.Task, poller_task: asyncio.Task
+) -> None:
+    """Cancel background tasks and stop the Telegram application cleanly."""
+    for task in (digest_task, poller_task):
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
     if application.updater is not None and application.updater.running:
         await application.updater.stop()

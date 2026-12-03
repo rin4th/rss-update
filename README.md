@@ -4,7 +4,8 @@ A Python bot that fetches your RSS feeds once a day at a fixed local time, has a
 
 ## Features
 
-- One fetch per day: at `DAILY_DIGEST_TIME` the bot pulls every source, then sends the digest (no background polling)
+- One fetch per day for RSS: at `DAILY_DIGEST_TIME` the bot pulls every feed, then sends the digest
+- Telegram channel sources: public channels are fetched quietly every `TELEGRAM_FETCH_INTERVAL_MINUTES` because their preview only keeps ~20 posts; delivery is still the daily digest
 - AI curation per source: keeps actionable items (CVEs, breaches, exploited flaws, tooling), drops opinion, sponsored and personal-blog posts, and writes a short factual summary plus a "what matters today" line
 - Per-source `category` and free-text `prompt` to steer the model
 - Deterministic fallback: if the model is unreachable, the digest still goes out with plain previews
@@ -29,7 +30,8 @@ A Python bot that fetches your RSS feeds once a day at a fixed local time, has a
 .
 ├── main.py             # Entry point: bot, collector and digest scheduler
 ├── database.py         # SQLite schema, migrations and CRUD
-├── rss_monitor.py      # Feed fetching and article collection
+├── rss_monitor.py      # Source fetching and article collection
+├── telegram_source.py  # Public Telegram channel preview parser
 ├── digest.py           # Digest rendering and daily scheduler
 ├── curator.py          # AI selection and summarization
 ├── telegram_bot.py     # Command handlers and message delivery
@@ -59,6 +61,8 @@ AI_LANGUAGE=English
 AI_TIMEOUT_SECONDS=60
 SEND_EMPTY_DIGEST=false
 FIRST_RUN_MAX_ITEMS=10
+TELEGRAM_FETCH_INTERVAL_MINUTES=120
+TELEGRAM_CHECK_MINUTES=15
 DATABASE_PATH=data/rss_bot.db
 ```
 
@@ -76,7 +80,9 @@ DATABASE_PATH=data/rss_bot.db
 | `AI_LANGUAGE` | Language for the generated summaries |
 | `AI_TIMEOUT_SECONDS` | Per-request timeout for the model call |
 | `SEND_EMPTY_DIGEST` | `true` sends a "no new items" message on quiet days |
-| `FIRST_RUN_MAX_ITEMS` | Items queued on a feed's first fetch (default 10, `0` = all) |
+| `FIRST_RUN_MAX_ITEMS` | Items queued on a source's first fetch (default 10, `0` = all) |
+| `TELEGRAM_FETCH_INTERVAL_MINUTES` | How often Telegram channels are fetched in the background (default 120) |
+| `TELEGRAM_CHECK_MINUTES` | How often the poller wakes up to look for due channels (default 15) |
 | `DATABASE_PATH` | SQLite file path. In Docker this is set to `/app/data/rss_bot.db` |
 
 ## Running locally
@@ -114,6 +120,7 @@ All commands require that you are the configured `TELEGRAM_ADMIN_ID`.
 | `/start` | Welcome message |
 | `/help` | List available commands |
 | `/add_feed <RSS_URL> [category]` | Validate and add a new feed |
+| `/add_channel <@name\|t.me/name> [category]` | Add a public Telegram channel |
 | `/list_feeds` | Show all monitored feeds with their ids |
 | `/remove_feed <FEED_ID>` | Remove a feed by id |
 | `/set_category <FEED_ID> <name>` | Set the category label for a feed |
@@ -125,7 +132,9 @@ When you add a feed, the bot fetches and parses it before saving so invalid URLs
 
 ## How it works
 
-The bot runs two concurrent tasks: the Telegram application (commands) and the digest scheduler. Nothing is fetched between digests.
+The bot runs three concurrent tasks: the Telegram application (commands), the digest scheduler, and a quiet channel poller.
+
+RSS feeds are fetched only by a digest run. Telegram channels are fetched every `TELEGRAM_FETCH_INTERVAL_MINUTES`, because a channel's web preview keeps only its last ~20 posts; the poller only queues posts and never sends messages.
 
 At `DAILY_DIGEST_TIME` in `TIMEZONE` the scheduler:
 
@@ -152,6 +161,12 @@ Delivery details:
 - On a feed's first fetch, only the newest `FIRST_RUN_MAX_ITEMS` entries are queued; the rest of the backlog is recorded as already seen.
 - Because the fetch happens once a day, entries that disappear from a feed's window before the next run cannot be seen. Feeds that keep only a handful of entries and publish dozens per day will lose the tail; everything still in the feed is picked up.
 
+Telegram channel limits:
+
+- Only public channels with an open web preview (`t.me/s/<name>`) can be read. Private channels and channels that disable preview expose no posts at all; `/add_channel` rejects them with that message.
+- The preview holds ~20 posts. A channel posting more than 20 items per `TELEGRAM_FETCH_INTERVAL_MINUTES` will lose the overflow — measured: CyberMonitum posts ~145/day, so a 120-minute cadence is already close to the limit of a 20-post window.
+- Posts have no title, so the first line becomes the headline and the whole post is passed to the model as the summary.
+
 ## Database schema
 
 `feeds`
@@ -163,6 +178,9 @@ Delivery details:
 | title | TEXT |
 | category | TEXT |
 | prompt | TEXT |
+| kind | TEXT DEFAULT 'rss' |
+| interval_minutes | INTEGER |
+| last_fetch_at | TIMESTAMP |
 | added_at | TIMESTAMP DEFAULT CURRENT_TIMESTAMP |
 | active | BOOLEAN DEFAULT 1 |
 
@@ -204,3 +222,4 @@ python -m unittest discover -s tests -t .
 - Digest looks like plain previews instead of AI summaries — check the logs for "Curation unavailable"; the model endpoint was unreachable or returned junk. Verify `AI_BASE_URL` is reachable from the VPS and that `AI_API_KEY` is set.
 - Digest arrived empty or with old items — `FIRST_RUN_MAX_ITEMS` and the migration note above explain the first run.
 - "Could not parse that URL as an RSS feed" — the URL did not return a valid RSS or Atom document. Verify it in a browser.
+- "/add_channel says the channel exposes no posts" — the channel has no public web preview (private, or preview disabled). Nothing can be done without a user session on that account.

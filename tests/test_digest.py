@@ -19,6 +19,7 @@ from digest import (
     group_by_feed,
 )
 from curator import Curation, CuratedItem
+from telegram_source import ChannelPost
 from telegram_bot import send_digest_message
 
 TZ = ZoneInfo("Asia/Jakarta")
@@ -456,6 +457,95 @@ class MonitorTests(TempDatabaseTestCase):
         self.add_feed("Fake Feed")
         queued = self._poll_with(self._fake_feed(25), first_run_max_items=0)
         self.assertEqual(queued, 25)
+
+
+class ChannelCollectTests(TempDatabaseTestCase):
+    def _posts(self, count: int, channel: str = "testchan") -> list[ChannelPost]:
+        return [
+            ChannelPost(
+                post_id=f"{channel}/{i}",
+                link=f"https://t.me/{channel}/{i}",
+                title=f"Post {i}",
+                summary=f"Body of post {i}.",
+                published="Dec 02, 2026",
+            )
+            for i in range(1, count + 1)
+        ]
+
+    def _collect_with(self, posts, **kwargs) -> int:
+        import rss_monitor as rss_module
+
+        original = rss_module.fetch_channel
+        rss_module.fetch_channel = lambda username, timeout=30: ("Test", posts)
+        try:
+            collector = rss_module.FeedCollector(self.db, **kwargs)
+            return asyncio.run(collector.collect())
+        finally:
+            rss_module.fetch_channel = original
+
+    def add_channel(self, interval: int = 120) -> int:
+        feed_id = self.db.add_feed(
+            "https://t.me/testchan",
+            "Test",
+            kind="telegram",
+            interval_minutes=interval,
+        )
+        assert feed_id is not None
+        return feed_id
+
+    def test_posts_are_queued_and_first_run_capped(self) -> None:
+        feed_id = self.add_channel()
+        queued = self._collect_with(self._posts(25), first_run_max_items=10)
+
+        self.assertEqual(queued, 10)
+        self.assertEqual(self.db.count_pending(), 10)
+        self.assertEqual(self.db.count_articles(feed_id), 25)
+
+        self.assertEqual(self._collect_with(self._posts(25), first_run_max_items=10), 0)
+
+    def test_due_only_skips_recently_fetched_channel(self) -> None:
+        self.add_channel()
+        import rss_monitor as rss_module
+
+        original = rss_module.fetch_channel
+        called = {"n": 0}
+
+        def fake(username, timeout=30):
+            called["n"] += 1
+            return "Test", self._posts(3)
+
+        rss_module.fetch_channel = fake
+        try:
+            collector = rss_module.FeedCollector(self.db)
+            first = asyncio.run(collector.collect(due_only=True))
+            second = asyncio.run(collector.collect(due_only=True))
+        finally:
+            rss_module.fetch_channel = original
+
+        self.assertEqual(first, 3)
+        self.assertEqual(second, 0)
+        self.assertEqual(called["n"], 1)
+
+    def test_due_only_ignores_rss_sources(self) -> None:
+        self.add_feed("https://example.com/feed")
+        import rss_monitor as rss_module
+
+        original = rss_module.parse_feed
+        rss_module.parse_feed = lambda url: (_ for _ in ()).throw(
+            AssertionError("RSS feed must not be fetched by due_only")
+        )
+        try:
+            collector = rss_module.FeedCollector(self.db)
+            self.assertEqual(asyncio.run(collector.collect(due_only=True)), 0)
+        finally:
+            rss_module.parse_feed = original
+
+    def test_channel_with_no_visible_posts_marks_fetch_time(self) -> None:
+        feed_id = self.add_channel()
+        self.assertEqual(self._collect_with([]), 0)
+        feed = self.db.get_feed(feed_id)
+        assert feed is not None
+        self.assertIsNotNone(feed["last_fetch_at"])
 
 
 class LinkPreviewTests(unittest.TestCase):

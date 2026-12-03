@@ -7,11 +7,13 @@ import html
 import logging
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import feedparser
 
 from database import Database
+from telegram_source import channel_username, fetch_channel
 
 logger = logging.getLogger(__name__)
 
@@ -129,27 +131,111 @@ class FeedCollector:
         self.db = db
         self.first_run_max_items = max(0, first_run_max_items)
 
-    async def collect(self) -> int:
-        """Fetch every active feed once.
+    async def collect(self, due_only: bool = False) -> int:
+        """Fetch sources and queue new articles.
+
+        Args:
+            due_only: When True, only sources whose own interval has elapsed are
+                fetched (used by the background channel poller). RSS feeds have
+                no interval, so they are skipped in that mode.
 
         Returns:
-            Number of newly queued articles across all feeds.
+            Number of newly queued articles across all fetched sources.
         """
         feeds = self.db.list_feeds(active_only=True)
-        logger.info("Fetching %d feed(s)", len(feeds))
+        selected = [feed for feed in feeds if not due_only or self._is_due(feed)]
+        if not selected:
+            return 0
+        logger.info(
+            "Fetching %d of %d source(s)%s",
+            len(selected),
+            len(feeds),
+            " (due only)" if due_only else "",
+        )
+
         collected = 0
-        for feed in feeds:
+        for feed in selected:
+            kind = feed["kind"] or "rss"
             try:
-                collected += await self._collect_feed(
-                    feed["id"], feed["url"], feed["title"]
-                )
+                if kind == "telegram":
+                    collected += await self._collect_channel(feed)
+                else:
+                    collected += await self._collect_feed(
+                        feed["id"], feed["url"], feed["title"]
+                    )
             except Exception:
                 logger.exception(
-                    "Unexpected error fetching feed %d (%s)",
+                    "Unexpected error fetching source %d (%s)",
                     feed["id"],
                     feed["url"],
                 )
         logger.info("Fetched %d new article(s)", collected)
+        return collected
+
+    @staticmethod
+    def _is_due(feed) -> bool:
+        """Return whether an interval-based source is due for a fetch."""
+        interval = feed["interval_minutes"]
+        if not interval:
+            return False
+        last = feed["last_fetch_at"]
+        if not last:
+            return True
+        try:
+            last_dt = datetime.fromisoformat(str(last))
+        except ValueError:
+            return True
+        if last_dt.tzinfo is None:
+            last_dt = last_dt.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) - last_dt >= timedelta(
+            minutes=int(interval)
+        )
+
+    async def _collect_channel(self, feed) -> int:
+        """Fetch a public Telegram channel and queue its new posts."""
+        feed_id = int(feed["id"])
+        username = channel_username(feed["url"])
+        title, posts = await asyncio.to_thread(fetch_channel, username)
+        self.db.mark_feed_fetched(feed_id)
+
+        if not posts:
+            return 0
+
+        first_run = self.db.count_articles(feed_id) == 0
+        cap = self.first_run_max_items
+        cutoff = len(posts) - cap if first_run and cap else 0
+        collected = 0
+        skipped = 0
+
+        for index, post in enumerate(posts):
+            if self.db.is_article_processed(feed_id, post.post_id):
+                continue
+            row_id = self.db.save_article(
+                feed_id=feed_id,
+                article_id=post.post_id,
+                title=post.title,
+                link=post.link,
+                summary=post.summary,
+                published=post.published,
+            )
+            if row_id is None:
+                continue
+            if index < cutoff:
+                self.db.mark_notified([row_id])
+                skipped += 1
+                continue
+            collected += 1
+
+        label = title or f"@{username}"
+        if skipped:
+            logger.info(
+                "Channel %s: first fetch, queued newest %d of %d post(s)",
+                label,
+                collected,
+                collected + skipped,
+            )
+        elif collected:
+            logger.info("Channel %s: %d new post(s) queued", label, collected)
         return collected
 
     async def _collect_feed(
