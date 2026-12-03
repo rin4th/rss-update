@@ -176,8 +176,12 @@ Categories are optional, but they are validated: `/add_feed` and `/set_category`
 | `malware` | malware families, campaigns and technical analyses |
 | `threat-intel` | vendor threat-intelligence reports and aggregators |
 | `vendor` | product bulletins and changelogs; kept only when a CVE or incident is involved |
+| `blog` | personal or independent research blogs; kept only when a post reports a concrete incident, exploit or CVE-backed vulnerability |
+| `platform` | bug bounty and vendor platform updates: feature, API and policy release notes; kept only when it discloses a security incident or a CVE |
 
 The description is passed to the model with each source, so `vendor` is treated more skeptically than `vulnerability`. Leaving the category out is allowed and simply passes no hint.
+
+`blog` and `platform` sources will usually produce nothing — that is intended, not a bug. The exclusion is content-based and applies even with no category; the label only helps the model judge and stops you wondering why a source is quiet.
 
 ## How it works
 

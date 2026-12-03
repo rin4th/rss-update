@@ -13,6 +13,8 @@ CATEGORIES: dict[str, str] = {
     "malware": "malware families, campaigns and technical analyses",
     "threat-intel": "vendor threat-intelligence reports and aggregators",
     "vendor": "product bulletins and changelogs; kept only when a CVE or incident is involved",
+    "blog": "personal or independent research blogs; kept only when a post reports a concrete incident, exploit or CVE-backed vulnerability",
+    "platform": "bug bounty and vendor platform updates: feature, API and policy release notes; kept only when it discloses a security incident or a CVE",
 }
 
 
