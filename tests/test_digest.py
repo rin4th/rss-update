@@ -113,19 +113,30 @@ class FormattingTests(unittest.TestCase):
         rows = [make_row(0), make_row(1), make_row(2)]
         curation = Curation(
             intro="Top picks.",
-            items=[CuratedItem(1, "AI one."), CuratedItem(3, "AI three.")],
+            items=[
+                CuratedItem(1, "AI one.", "critical"),
+                CuratedItem(3, "AI three.", "normal"),
+            ],
         )
-        pages = build_curated_pages("Feed", "vulnerability", curation, rows, 320)
+        pages = build_curated_pages(curation, rows, 320)
         text = pages[0]
 
-        self.assertIn("vulnerability", text)
-        self.assertIn("2 item(s)", text)
+        self.assertIn("Daily security digest", text)
+        self.assertIn("2 selected from 3", text)
         self.assertIn("<i>Top picks.</i>", text)
         self.assertIn("AI one.", text)
         self.assertIn("AI three.", text)
+        self.assertIn("Feb 21, 2026 \u00b7 Example Feed", text)
         self.assertIn("Article 0", text)
         self.assertNotIn("Article 1", text)
         self.assertIn("Article 2", text)
+
+    def test_critical_items_are_marked(self) -> None:
+        curation = Curation(
+            intro="", items=[CuratedItem(1, "AI one.", "critical")]
+        )
+        text = build_curated_pages(curation, [make_row(0)], 320)[0]
+        self.assertIn("1. \U0001f534 <b>", text)
 
 
 class DatabaseTests(TempDatabaseTestCase):
@@ -340,8 +351,8 @@ class SchedulerTests(TempDatabaseTestCase):
         self.db.set_feed_profile(feed_id, category="vulnerability")
         sent: list[str] = []
 
-        async def curate(title, category, prompt, rows):
-            self.assertEqual(category, "vulnerability")
+        async def curate(rows):
+            self.assertEqual(rows[0]["feed_category"], "vulnerability")
             return Curation(
                 intro="One pick.", items=[CuratedItem(2, "AI summary two.")]
             )
@@ -354,10 +365,11 @@ class SchedulerTests(TempDatabaseTestCase):
             summary_chars=320,
             curate=curate,
         )
-        feeds_sent, articles_sent = asyncio.run(scheduler.send_digest())
+        sources, articles_sent = asyncio.run(scheduler.send_digest())
 
-        self.assertEqual((feeds_sent, articles_sent), (1, 1))
+        self.assertEqual((sources, articles_sent), (1, 1))
         self.assertIn("AI summary two.", sent[0])
+        self.assertIn("Article 1", sent[0])
         self.assertNotIn("Article 0", sent[0])
         self.assertEqual(self.db.count_pending(), 0)
 
@@ -366,7 +378,7 @@ class SchedulerTests(TempDatabaseTestCase):
         self.queue_article(feed_id, 0)
         sent: list[str] = []
 
-        async def curate(title, category, prompt, rows):
+        async def curate(rows):
             raise RuntimeError("api down")
 
         scheduler = DigestScheduler(
@@ -377,9 +389,9 @@ class SchedulerTests(TempDatabaseTestCase):
             summary_chars=320,
             curate=curate,
         )
-        feeds_sent, articles_sent = asyncio.run(scheduler.send_digest())
+        sources, articles_sent = asyncio.run(scheduler.send_digest())
 
-        self.assertEqual((feeds_sent, articles_sent), (1, 1))
+        self.assertEqual((sources, articles_sent), (1, 1))
         self.assertIn("Article 0", sent[0])
 
     def test_curation_keeping_nothing_sends_nothing(self) -> None:
@@ -387,7 +399,7 @@ class SchedulerTests(TempDatabaseTestCase):
         self.queue_article(feed_id, 0)
         sent: list[str] = []
 
-        async def curate(title, category, prompt, rows):
+        async def curate(rows):
             return Curation(intro="", items=[])
 
         scheduler = DigestScheduler(
@@ -398,9 +410,9 @@ class SchedulerTests(TempDatabaseTestCase):
             summary_chars=320,
             curate=curate,
         )
-        feeds_sent, articles_sent = asyncio.run(scheduler.send_digest())
+        sources, articles_sent = asyncio.run(scheduler.send_digest())
 
-        self.assertEqual((feeds_sent, articles_sent), (0, 0))
+        self.assertEqual((sources, articles_sent), (0, 0))
         self.assertEqual(sent, [])
         self.assertEqual(self.db.count_pending(), 0)
 

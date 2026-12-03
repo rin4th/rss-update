@@ -73,6 +73,7 @@ def load_config() -> dict:
     ai_model = os.getenv("AI_MODEL", "ocg/deepseek-v4.1-flash")
     ai_language = os.getenv("AI_LANGUAGE", "English")
     ai_timeout_raw = os.getenv("AI_TIMEOUT_SECONDS", "60")
+    max_digest_raw = os.getenv("MAX_DIGEST_ITEMS", "12")
     channel_interval_raw = os.getenv("TELEGRAM_FETCH_INTERVAL_MINUTES", "120")
     channel_check_raw = os.getenv("TELEGRAM_CHECK_MINUTES", "15")
     tg_api_id_raw = os.getenv("TELEGRAM_API_ID", "")
@@ -114,6 +115,15 @@ def load_config() -> dict:
         ai_timeout = float(ai_timeout_raw)
     except ValueError:
         logger.error("AI_TIMEOUT_SECONDS must be a number")
+        sys.exit(1)
+
+    try:
+        max_digest_items = int(max_digest_raw)
+    except ValueError:
+        logger.error("MAX_DIGEST_ITEMS must be an integer")
+        sys.exit(1)
+    if max_digest_items < 1:
+        logger.error("MAX_DIGEST_ITEMS must be at least 1")
         sys.exit(1)
 
     try:
@@ -169,6 +179,7 @@ def load_config() -> dict:
             "model": ai_model,
             "language": ai_language,
             "timeout": ai_timeout,
+            "max_digest_items": max_digest_items,
         },
         "channel_interval": channel_interval,
         "channel_check": channel_check,
@@ -229,6 +240,7 @@ async def run() -> None:
             model=ai["model"],
             language=ai["language"],
             timeout=ai["timeout"],
+            max_digest_items=ai["max_digest_items"],
         )
         logger.info("AI curation enabled (model=%s)", ai["model"])
     else:

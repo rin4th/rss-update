@@ -1,4 +1,4 @@
-"""Tests for the AI curator: response decoding and validation."""
+"""Tests for the global AI curator: selection, ranking and validation."""
 
 from __future__ import annotations
 
@@ -28,8 +28,25 @@ DELTA_BODY = (
 )
 
 
-def row(index: int, title: str = "Title", summary: str = "Body") -> dict:
-    return {"id": index, "title": title, "summary": summary}
+def row(
+    index: int,
+    source: str = "The Hacker News",
+    title: str = "Title",
+    summary: str = "Body",
+    category: str = "",
+    prompt: str = "",
+) -> dict:
+    return {
+        "id": index + 1,
+        "feed_id": 1,
+        "feed_title": source,
+        "feed_category": category,
+        "feed_prompt": prompt,
+        "title": title,
+        "summary": summary,
+        "link": f"https://example.com/{index}",
+        "published": "Feb 21, 2026",
+    }
 
 
 class ExtractContentTests(unittest.TestCase):
@@ -49,12 +66,12 @@ class ExtractContentTests(unittest.TestCase):
 class FakeCurator(Curator):
     """Curator with the HTTP layer replaced by a fixed body."""
 
-    def __init__(self, body: str, fail_times: int = 0) -> None:
-        super().__init__("http://example/v1", "key", "model", timeout=1)
+    def __init__(self, body: str, fail_times: int = 0, **kwargs) -> None:
+        super().__init__("http://example/v1", "key", "model", timeout=1, **kwargs)
         self.body = body
         self.fail_times = fail_times
         self.calls = 0
-        self.last_payload: dict | None = None
+        self.last_payload: dict = {}
 
     async def _post(self, payload: dict) -> str:
         self.calls += 1
@@ -69,24 +86,32 @@ def body_for(content: str) -> str:
 
 
 class CurateTests(unittest.TestCase):
-    def test_keeps_selected_items_only(self) -> None:
+    def test_keeps_model_order_and_importance(self) -> None:
         content = json.dumps(
             {
                 "intro": "What matters today.",
                 "items": [
-                    {"id": 3, "summary": "Third item summary."},
-                    {"id": 1, "summary": "First item summary."},
+                    {"id": 2, "importance": "critical", "summary": "Second."},
+                    {"id": 1, "importance": "high", "summary": "First."},
                 ],
             }
         )
-        curator = FakeCurator(body_for(content))
-        rows = [row(1), row(2), row(3)]
-        result = asyncio.run(curator.curate("Feed", "vulnerability", "", rows))
+        result = asyncio.run(FakeCurator(body_for(content)).curate([row(1), row(2)]))
 
-        self.assertIsInstance(result, Curation)
         assert result is not None
-        self.assertEqual([item.index for item in result.items], [1, 3])
+        self.assertEqual([item.index for item in result.items], [2, 1])
+        self.assertEqual(
+            [item.importance for item in result.items], ["critical", "high"]
+        )
         self.assertEqual(result.intro, "What matters today.")
+
+    def test_unknown_importance_falls_back_to_normal(self) -> None:
+        content = json.dumps(
+            {"intro": "", "items": [{"id": 1, "importance": "urgent!!", "summary": "s"}]}
+        )
+        result = asyncio.run(FakeCurator(body_for(content)).curate([row(1)]))
+        assert result is not None
+        self.assertEqual(result.items[0].importance, "normal")
 
     def test_out_of_range_and_duplicate_ids_are_dropped(self) -> None:
         content = json.dumps(
@@ -101,50 +126,75 @@ class CurateTests(unittest.TestCase):
                 ],
             }
         )
-        curator = FakeCurator(body_for(content))
-        result = asyncio.run(curator.curate("Feed", "", "", [row(1), row(2)]))
+        result = asyncio.run(FakeCurator(body_for(content)).curate([row(1), row(2)]))
         assert result is not None
         self.assertEqual([item.index for item in result.items], [1])
 
+    def test_digest_size_is_capped(self) -> None:
+        content = json.dumps(
+            {
+                "intro": "",
+                "items": [{"id": i, "summary": f"s{i}"} for i in range(1, 11)],
+            }
+        )
+        curator = FakeCurator(body_for(content), max_digest_items=4)
+        result = asyncio.run(curator.curate([row(i) for i in range(1, 11)]))
+        assert result is not None
+        self.assertEqual(len(result.items), 4)
+        self.assertEqual([item.index for item in result.items], [1, 2, 3, 4])
+
     def test_invalid_json_retries_then_gives_up(self) -> None:
         curator = FakeCurator(body_for("not json at all"))
-        result = asyncio.run(curator.curate("Feed", "", "", [row(1)]))
+        result = asyncio.run(curator.curate([row(1)]))
         self.assertIsNone(result)
         self.assertEqual(curator.calls, 2)
 
     def test_transport_failure_retries_then_gives_up(self) -> None:
         curator = FakeCurator(body_for('{"items": []}'), fail_times=5)
-        result = asyncio.run(curator.curate("Feed", "", "", [row(1)]))
+        result = asyncio.run(curator.curate([row(1)]))
         self.assertIsNone(result)
         self.assertEqual(curator.calls, 2)
 
     def test_retry_succeeds_on_second_attempt(self) -> None:
         curator = FakeCurator(body_for('{"intro": "", "items": []}'), fail_times=1)
-        result = asyncio.run(curator.curate("Feed", "", "", [row(1)]))
-        self.assertIsNotNone(result)
+        self.assertIsNotNone(asyncio.run(curator.curate([row(1)])))
         self.assertEqual(curator.calls, 2)
 
-    def test_payload_carries_source_profile_and_ids(self) -> None:
+    def test_payload_has_sources_and_item_attribution(self) -> None:
         curator = FakeCurator(body_for('{"intro": "", "items": []}'))
-        asyncio.run(
-            curator.curate(
-                "The Hacker News", "vulnerability", "skip sponsored posts", [row(1), row(2)]
-            )
-        )
-        assert curator.last_payload is not None
+        rows = [
+            row(1, source="The Hacker News", category="vulnerability",
+                prompt="skip vendor posts"),
+            row(2, source="The Hacker News", category="vulnerability"),
+            row(3, source="BleepingComputer", category="news"),
+        ]
+        asyncio.run(curator.curate(rows))
+
         user = json.loads(curator.last_payload["messages"][1]["content"])
-        self.assertEqual(user["source"], "The Hacker News")
-        self.assertEqual(user["category"], "vulnerability")
-        self.assertEqual(user["instructions"], "skip sponsored posts")
-        self.assertEqual([item["id"] for item in user["items"]], [1, 2])
+        self.assertEqual(user["max_items"], 12)
+        self.assertEqual(len(user["sources"]), 2)
+        hacker_news = next(
+            source
+            for source in user["sources"]
+            if source["source"] == "The Hacker News"
+        )
+        self.assertEqual(hacker_news["category"], "vulnerability")
+        self.assertEqual(hacker_news["instructions"], "skip vendor posts")
         self.assertEqual(
-            curator.last_payload["response_format"], {"type": "json_object"}
+            [item["source"] for item in user["items"]],
+            ["The Hacker News", "The Hacker News", "BleepingComputer"],
         )
 
     def test_empty_rows_skip_the_call(self) -> None:
         curator = FakeCurator(body_for('{"items": []}'))
-        self.assertIsNone(asyncio.run(curator.curate("Feed", "", "", [])))
+        self.assertIsNone(asyncio.run(curator.curate([])))
         self.assertEqual(curator.calls, 0)
+
+    def test_result_type(self) -> None:
+        result = asyncio.run(
+            FakeCurator(body_for('{"intro": "", "items": []}')).curate([row(1)])
+        )
+        self.assertIsInstance(result, Curation)
 
 
 if __name__ == "__main__":

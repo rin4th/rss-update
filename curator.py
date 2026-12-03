@@ -1,4 +1,4 @@
-"""AI curation of digest items via an OpenAI-compatible chat endpoint."""
+"""AI curation: one global selection across every source, ranked by importance."""
 
 from __future__ import annotations
 
@@ -11,18 +11,33 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-MAX_ITEMS_PER_CALL = 40
+MAX_ITEMS_PER_CALL = 120
+MAX_ITEMS_IN_DIGEST = 12
 MAX_INPUT_SUMMARY = 400
 MAX_OUTPUT_SUMMARY = 600
+IMPORTANCE_LEVELS = {"critical", "high", "normal"}
 
 SYSTEM_PROMPT = (
-    "You are a security news editor building a daily digest for an experienced "
-    "security engineer. Be strict: keep only actionable or materially important "
-    "items - new vulnerabilities with severity, actively exploited flaws, "
-    "breaches, malware campaigns, notable tool or defense releases. Drop opinion "
-    "pieces, listicles, sponsored content, personal blog posts, event "
-    "announcements and marketing. Never invent items or ids, and only use ids "
-    "that appear in the input. Return JSON only."
+    "You are the editor of a daily security briefing for an experienced "
+    "security engineer. You receive items from many sources at once.\n\n"
+    "Keep only what is worth their time, then rank what you keep by importance:\n"
+    "- actively exploited vulnerabilities and critical or high-severity CVEs "
+    "with technical detail or a public exploit\n"
+    "- significant breaches, ransomware victims, and data leaks with real impact\n"
+    "- malware campaigns, threat actor activity, and notable defender or attacker "
+    "tooling\n"
+    "- research with demonstrated real-world impact\n\n"
+    "Drop:\n"
+    "- personal blog posts and opinion or analysis pieces with no new facts\n"
+    "- vendor marketing, product announcements, and API or changelog updates\n"
+    "- platform release notes, including bug bounty platform feature and policy "
+    "updates\n"
+    "- event, webinar, and conference announcements\n"
+    "- sponsored content, listicles, and low-severity CVEs with no exploitation\n\n"
+    "If several items cover the same story, keep only the most complete one and "
+    "drop the rest. Order the kept items from most to least important, and never "
+    "exceed the max_items value. Never invent items or ids; only use ids that "
+    "appear in the input. Return JSON only."
 )
 
 
@@ -32,6 +47,7 @@ class CuratedItem:
 
     index: int
     summary: str
+    importance: str = "normal"
 
 
 @dataclass
@@ -101,7 +117,7 @@ def _strip_fences(text: str) -> str:
 
 
 class Curator:
-    """Selects and summarizes items for one feed using a chat completion."""
+    """Selects and ranks items across all sources in a single chat completion."""
 
     def __init__(
         self,
@@ -109,8 +125,9 @@ class Curator:
         api_key: str,
         model: str,
         language: str = "English",
-        timeout: float = 60.0,
+        timeout: float = 90.0,
         max_items: int = MAX_ITEMS_PER_CALL,
+        max_digest_items: int = MAX_ITEMS_IN_DIGEST,
     ) -> None:
         """Initialize the curator.
 
@@ -121,6 +138,7 @@ class Curator:
             language: Language for the generated summaries.
             timeout: Per-request timeout in seconds.
             max_items: Maximum items sent in one call.
+            max_digest_items: Maximum items kept in the final digest.
         """
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -128,31 +146,24 @@ class Curator:
         self.language = language
         self.timeout = timeout
         self.max_items = max(1, max_items)
+        self.max_digest_items = max(1, max_digest_items)
 
-    async def curate(
-        self,
-        feed_title: str,
-        category: str,
-        instructions: str,
-        rows: Sequence,
-    ) -> Optional[Curation]:
-        """Ask the model which items to keep and how to summarize them.
+    async def curate(self, rows: Sequence) -> Optional[Curation]:
+        """Ask the model what to keep across every source, ranked.
 
         Args:
-            feed_title: Human-readable source name.
-            category: Short label for the source, may be empty.
-            instructions: Per-source instruction from the database, may be empty.
-            rows: Pending article rows for this feed.
+            rows: Pending article rows, each carrying feed_title,
+                feed_category, feed_prompt, title and summary.
 
         Returns:
-            A Curation, or None when the endpoint failed or returned junk
-            (callers fall back to the non-AI digest).
+            A Curation ordered by importance, or None when the endpoint failed
+            or returned junk (callers fall back to the plain digest).
         """
         selected = list(rows)[: self.max_items]
         if not selected:
             return None
 
-        payload = self._build_payload(feed_title, category, instructions, selected)
+        payload = self._build_payload(selected)
         for attempt in (1, 2):
             try:
                 body = await self._post(payload)
@@ -160,35 +171,44 @@ class Curator:
                 if curation is not None:
                     return curation
             except Exception as exc:  # network, HTTP status, decoding
-                logger.warning(
-                    "Curation attempt %d failed for %s: %s",
-                    attempt,
-                    feed_title,
-                    exc,
-                )
-        logger.error("Curation unavailable for %s; falling back", feed_title)
+                logger.warning("Curation attempt %d failed: %s", attempt, exc)
+        logger.error("Curation unavailable; falling back to plain digest")
         return None
 
-    def _build_payload(
-        self, feed_title: str, category: str, instructions: str, rows: Sequence
-    ) -> dict:
-        items = [
-            {
-                "id": position,
-                "title": str(row["title"] or ""),
-                "summary": str(row["summary"] or "")[:MAX_INPUT_SUMMARY],
-            }
-            for position, row in enumerate(rows, 1)
-        ]
+    def _build_payload(self, rows: Sequence) -> dict:
+        sources: dict[str, dict] = {}
+        items = []
+        for position, row in enumerate(rows, 1):
+            source = str(row["feed_title"] or "unknown")
+            if source not in sources:
+                sources[source] = {
+                    "source": source,
+                    "category": str(row["feed_category"] or ""),
+                    "instructions": str(row["feed_prompt"] or ""),
+                }
+            items.append(
+                {
+                    "id": position,
+                    "source": source,
+                    "title": str(row["title"] or ""),
+                    "summary": str(row["summary"] or "")[:MAX_INPUT_SUMMARY],
+                }
+            )
+
         user = {
-            "source": feed_title,
-            "category": category or "",
-            "instructions": instructions or "",
             "language": self.language,
+            "max_items": self.max_digest_items,
+            "sources": list(sources.values()),
             "items": items,
             "output_format": {
-                "intro": "one or two sentences on what matters today",
-                "items": [{"id": 1, "summary": "1-2 sentence factual summary"}],
+                "intro": "one or two sentences on what matters most today",
+                "items": [
+                    {
+                        "id": 1,
+                        "importance": "critical | high | normal",
+                        "summary": "1-2 sentence factual summary",
+                    }
+                ],
             },
         }
         return {
@@ -241,6 +261,8 @@ class Curator:
         seen: set[int] = set()
         curated: list[CuratedItem] = []
         for entry in raw_items:
+            if len(curated) >= self.max_digest_items:
+                break
             if not isinstance(entry, dict):
                 continue
             raw_id = entry.get("id")
@@ -255,13 +277,17 @@ class Curator:
                 continue
             if not isinstance(summary, str) or not summary.strip():
                 continue
+            importance = str(entry.get("importance") or "normal").lower()
+            if importance not in IMPORTANCE_LEVELS:
+                importance = "normal"
             seen.add(index)
             curated.append(
                 CuratedItem(
                     index=index,
                     summary=" ".join(summary.split())[:MAX_OUTPUT_SUMMARY],
+                    importance=importance,
                 )
             )
 
-        curated.sort(key=lambda item: item.index)
+        # Keep the model's ordering: it is the importance ranking.
         return Curation(intro=" ".join(intro.split())[:400], items=curated)

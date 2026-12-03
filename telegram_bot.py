@@ -346,7 +346,7 @@ async def cmd_digest_now(
     fetched, feeds_sent, articles_sent = await scheduler.run_digest(force=True)
     if articles_sent:
         summary = (
-            f"Digest sent: {articles_sent} item(s) from {feeds_sent} feed(s) "
+            f"Digest sent: {articles_sent} item(s) from {feeds_sent} source(s) "
             f"({fetched} fetched)."
         )
     else:

@@ -6,8 +6,8 @@ A Python bot that fetches your RSS feeds once a day at a fixed local time, has a
 
 - One fetch per day for RSS: at `DAILY_DIGEST_TIME` the bot pulls every feed, then sends the digest
 - Telegram channel sources: public channels are fetched quietly every `TELEGRAM_FETCH_INTERVAL_MINUTES` because their preview only keeps ~20 posts; delivery is still the daily digest
-- AI curation per source: keeps actionable items (CVEs, breaches, exploited flaws, tooling), drops opinion, sponsored and personal-blog posts, and writes a short factual summary plus a "what matters today" line
-- Per-source `category` and free-text `prompt` to steer the model
+- AI curation across all sources: one call ranks the day's items by importance, keeps the most relevant `MAX_DIGEST_ITEMS`, merges duplicate stories, and drops personal blogs, opinion, marketing, product/API changelogs and platform release notes
+- Per-source `category` and free-text `prompt` give the model context about each source
 - Deterministic fallback: if the model is unreachable, the digest still goes out with plain previews
 - Short summaries and link previews disabled
 - Automatic catch-up: a digest missed during downtime is fetched and sent on restart
@@ -61,6 +61,7 @@ AI_API_KEY=your_router_key
 AI_MODEL=ocg/deepseek-v4.1-flash
 AI_LANGUAGE=English
 AI_TIMEOUT_SECONDS=60
+MAX_DIGEST_ITEMS=12
 SEND_EMPTY_DIGEST=false
 FIRST_RUN_MAX_ITEMS=10
 TELEGRAM_FETCH_INTERVAL_MINUTES=120
@@ -81,6 +82,7 @@ DATABASE_PATH=data/rss_bot.db
 | `AI_MODEL` | Model id understood by the endpoint |
 | `AI_LANGUAGE` | Language for the generated summaries |
 | `AI_TIMEOUT_SECONDS` | Per-request timeout for the model call |
+| `MAX_DIGEST_ITEMS` | Maximum items kept in the daily digest after ranking (default 12) |
 | `SEND_EMPTY_DIGEST` | `true` sends a "no new items" message on quiet days |
 | `FIRST_RUN_MAX_ITEMS` | Items queued on a source's first fetch (default 10, `0` = all) |
 | `TELEGRAM_FETCH_INTERVAL_MINUTES` | How often Telegram channels are fetched in the background (default 120) |
@@ -168,22 +170,24 @@ RSS feeds are fetched only by a digest run. Telegram channels are fetched every 
 At `DAILY_DIGEST_TIME` in `TIMEZONE` the scheduler:
 
 1. Fetches every active feed once and stores the entries it has not seen before in the `articles` table with `notified = 0`.
-2. For each feed, sends the new entries to the model with the source's `category` and `prompt`, and gets back the ids worth keeping, a 1-2 sentence summary for each, and a short intro line.
-3. Renders one message per feed and sends it.
-4. Marks every entry notified after a successful send, including the ones the model dropped, so they do not resurface.
+2. Sends every new item, from every source, to the model in a single call, together with each source's category and prompt.
+3. Keeps the ranked result: at most `MAX_DIGEST_ITEMS` items, most important first, each with a short factual summary, plus an intro line. Duplicate stories across sources are merged into the most complete version.
+4. Renders one digest and sends it.
+5. Marks every entry notified after a successful send, including the ones the model dropped, so they do not resurface.
 
 Curation details:
 
-- The default policy is strict: keep vulnerabilities with severity, actively exploited flaws, breaches, malware campaigns and notable tool/defense releases; drop opinion, listicles, sponsored and personal-blog posts.
+- The default policy is strict: keep actively exploited flaws, critical/high-severity CVEs, breaches with real impact, malware campaigns and notable tooling; drop personal blogs, opinion, marketing, API/changelog updates, platform release notes, events and low-severity CVEs without exploitation.
+- Because the call sees every source at once, the same story reported by three sources appears once, taken from the version with the most detail.
 - A feed's `prompt` is appended to that policy, so `/set_prompt 2 skip anything about crypto` narrows one source without touching the others.
-- If the model errors, returns invalid JSON twice, or is unreachable, that feed falls back to the plain preview digest. The 07:00 message is never lost because of the model.
+- `critical` and `high` items get a 🔴/🟠 marker in front of the title; the list is already ordered by importance.
+- If the model errors, returns invalid JSON twice, or is unreachable, the digest falls back to plain per-source previews. The 07:00 message is never lost because of the model.
 - Items dropped by the model are still marked seen, so tomorrow's digest does not re-litigate them.
-- Cost per feed per day is roughly 2k input and 600 output tokens.
+- Cost per day is roughly 12k input and 2k output tokens for a handful of sources (under a cent).
 
 Delivery details:
 
-- Each entry is rendered as `N. title (link)`, the publication date, and the AI summary cut to `SUMMARY_MAX_CHARS` at a word boundary.
-- Link previews are disabled, so Telegram does not attach the article page (or its long description) under every message.
+- The digest is one message set: header, intro line, then the ranked items. Each entry shows the title as a link, the date and the source, and the AI summary.
 - Digests longer than Telegram's message limit are split into `(cont. i/n)` pages.
 - If a send fails, the entries stay queued and go out with the next digest.
 - The last digest date is stored in the `meta` table. If the bot was down at the scheduled time, it fetches and sends the missed digest as soon as it starts.

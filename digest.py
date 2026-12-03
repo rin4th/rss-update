@@ -10,7 +10,7 @@ from typing import Awaitable, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from database import Database
-from curator import Curation
+from curator import CuratedItem, Curation
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +24,7 @@ LAST_DIGEST_KEY = "last_digest_date"
 
 SendCallback = Callable[[str], Awaitable[None]]
 CollectCallback = Callable[[], Awaitable[int]]
-CurateCallback = Callable[
-    [str, str, str, Sequence], Awaitable[Optional[Curation]]
-]
+CurateCallback = Callable[[Sequence], Awaitable[Optional[Curation]]]
 
 
 def _shorten(text: str, limit: int) -> str:
@@ -134,20 +132,53 @@ def build_digest_pages(
     return _paginate(header, blocks, message_limit)
 
 
+_IMPORTANCE_MARKERS = {
+    "critical": "\U0001f534 ",
+    "high": "\U0001f7e0 ",
+    "normal": "",
+}
+
+
+def _format_curated_item(
+    index: int, row, item: CuratedItem, summary_chars: int
+) -> str:
+    """Render one globally selected item with its source and priority marker."""
+    title = _shorten(row["title"] or "(no title)", MAX_TITLE_CHARS)
+    link = (row["link"] or "").strip()
+    published = _shorten(row["published"] or "", 40)
+    source = _shorten(row["feed_title"] or "", 60)
+    summary = _shorten(item.summary, summary_chars)
+    marker = _IMPORTANCE_MARKERS.get(item.importance, "")
+
+    title_html = html.escape(title, quote=False)
+    if link.startswith(("http://", "https://")):
+        heading = (
+            f'{index}. {marker}<b><a href="{html.escape(link, quote=True)}">'
+            f"{title_html}</a></b>"
+        )
+    else:
+        heading = f"{index}. {marker}<b>{title_html}</b>"
+
+    meta = " \u00b7 ".join(part for part in (published, source) if part)
+    lines = [heading]
+    if meta:
+        lines.append(html.escape(meta, quote=False))
+    if summary:
+        lines.append(html.escape(summary, quote=False))
+    return "\n".join(lines)
+
+
 def build_curated_pages(
-    feed_title: str,
-    category: str,
     curation: Curation,
     rows: Sequence,
     summary_chars: int = DEFAULT_SUMMARY_CHARS,
     message_limit: int = MESSAGE_LIMIT,
 ) -> list[str]:
-    """Render a curated feed digest: intro line plus the model-selected items.
+    """Render the daily digest: one ranked list drawn from every source.
 
     Args:
-        feed_title: Title of the feed.
-        category: Category label for the header, may be empty.
-        curation: Items selected by the model, indexed from the input order.
+        curation: Items selected and ranked by the model, indexed from the
+            input order of ``rows``.
         rows: Pending article rows, in the order sent to the model.
         summary_chars: Maximum characters of the AI summary per entry.
         message_limit: Maximum characters per Telegram message.
@@ -162,20 +193,13 @@ def build_curated_pages(
         if item is None:
             continue
         blocks.append(
-            _format_item(
-                len(blocks) + 1,
-                row,
-                summary_chars,
-                summary_override=item.summary,
-            )
+            _format_curated_item(len(blocks) + 1, row, item, summary_chars)
         )
 
     header_lines = [
-        f"\U0001f514 <b>RSS Update: {html.escape(feed_title, quote=False)}</b>"
+        "\U0001f6e1\ufe0f <b>Daily security digest</b>",
+        f"{len(blocks)} selected from {len(rows)} item(s)",
     ]
-    meta = [html.escape(category, quote=False)] if category else []
-    meta.append(f"{len(blocks)} item(s)")
-    header_lines.append(" \u00b7 ".join(meta))
     if curation.intro:
         header_lines.append(f"<i>{html.escape(curation.intro, quote=False)}</i>")
 
@@ -319,99 +343,87 @@ class DigestScheduler:
         return (fetched, feeds_sent, articles_sent)
 
     async def send_digest(self, force: bool = False) -> tuple[int, int]:
-        """Send every pending article grouped by feed.
+        """Select across all pending items, then send one digest.
 
         Args:
             force: Send even when there is nothing new (used by /digest_now).
 
         Returns:
-            Tuple of (feeds sent, articles sent).
+            Tuple of (sources represented, articles sent).
         """
         async with self._lock:
             rows = self.db.get_pending_articles()
-            grouped = group_by_feed(rows)
 
-            if not grouped:
+            if not rows:
                 if force and self.send_empty:
-                    await self.send("\U0001f514 <b>RSS Update</b>\n\nNo new items.")
+                    await self.send(
+                        "\U0001f6e1\ufe0f <b>Daily security digest</b>\n\n"
+                        "No new items."
+                    )
                 logger.info("Digest run: no pending articles")
                 self.db.set_meta(LAST_DIGEST_KEY, self._today().isoformat())
                 return (0, 0)
 
-            feeds_sent = 0
-            articles_sent = 0
+            curation: Optional[Curation] = None
+            if self.curate is not None:
+                try:
+                    curation = await self.curate(rows)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Curation failed; using plain digest")
 
-            for feed_id, feed_rows in grouped.items():
-                feed_title = feed_rows[0]["feed_title"] or f"Feed #{feed_id}"
-                category = feed_rows[0]["feed_category"] or ""
-                prompt = feed_rows[0]["feed_prompt"] or ""
-
-                curation: Optional[Curation] = None
-                if self.curate is not None:
+            if curation is not None and not curation.items:
+                logger.info(
+                    "Curation kept nothing out of %d item(s)", len(rows)
+                )
+                if self.send_empty:
                     try:
-                        curation = await self.curate(
-                            feed_title, category, prompt, feed_rows
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        logger.exception(
-                            "Curation failed for %s; using plain digest",
-                            feed_title,
-                        )
-
-                if curation is not None and not curation.items:
-                    logger.info("Curation kept nothing for %s", feed_title)
-                    if self.send_empty:
-                        note = (
-                            f"\U0001f514 <b>RSS Update: "
-                            f"{html.escape(feed_title, quote=False)}</b>\n\n"
+                        await self.send(
+                            "\U0001f6e1\ufe0f <b>Daily security digest</b>\n\n"
                             "Nothing worth your time today."
                         )
-                        try:
-                            await self.send(note)
-                        except Exception:
-                            logger.exception("Failed to send empty note")
-                    self.db.mark_notified(
-                        [int(row["id"]) for row in feed_rows]
-                    )
-                    continue
+                    except Exception:
+                        logger.exception("Failed to send empty note")
+                self.db.mark_notified([int(row["id"]) for row in rows])
+                self.db.set_meta(LAST_DIGEST_KEY, self._today().isoformat())
+                return (0, 0)
 
-                if curation is not None:
-                    pages = build_curated_pages(
-                        feed_title,
-                        category,
-                        curation,
-                        feed_rows,
-                        self.summary_chars,
-                    )
-                    rendered = len(curation.items)
-                else:
-                    pages = build_digest_pages(
-                        feed_title, feed_rows, self.summary_chars
-                    )
-                    rendered = len(feed_rows)
-
-                try:
-                    for page in pages:
-                        await self.send(page)
-                except Exception:
-                    logger.exception(
-                        "Failed to send digest for feed %s; items stay queued",
-                        feed_title,
-                    )
-                    continue
-
-                self.db.mark_notified([int(row["id"]) for row in feed_rows])
-                feeds_sent += 1
-                articles_sent += rendered
-                logger.info(
-                    "Digest sent for %s: %d of %d item(s) in %d message(s)",
-                    feed_title,
-                    rendered,
-                    len(feed_rows),
-                    len(pages),
+            if curation is not None:
+                pages = build_curated_pages(
+                    curation, rows, self.summary_chars
                 )
+                sent_rows = [
+                    rows[item.index - 1] for item in curation.items
+                ]
+                rendered = len(sent_rows)
+            else:
+                pages = []
+                for feed_rows in group_by_feed(rows).values():
+                    pages.extend(
+                        build_digest_pages(
+                            feed_rows[0]["feed_title"] or "Feed",
+                            feed_rows,
+                            self.summary_chars,
+                        )
+                    )
+                sent_rows = rows
+                rendered = len(rows)
 
+            try:
+                for page in pages:
+                    await self.send(page)
+            except Exception:
+                logger.exception("Failed to send digest; items stay queued")
+                return (0, 0)
+
+            self.db.mark_notified([int(row["id"]) for row in rows])
             self.db.set_meta(LAST_DIGEST_KEY, self._today().isoformat())
-            return (feeds_sent, articles_sent)
+            sources = len({int(row["feed_id"]) for row in sent_rows})
+            logger.info(
+                "Digest sent: %d item(s) from %d source(s) in %d message(s)",
+                rendered,
+                sources,
+                len(pages),
+            )
+            return (sources, rendered)
