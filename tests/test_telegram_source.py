@@ -88,6 +88,22 @@ class ParserTests(unittest.TestCase):
         _, posts = parse_channel_html(html, "c")
         self.assertEqual(posts, [])
 
+    def test_json_envelope_post_uses_title_field(self) -> None:
+        from telegram_source import _split_title
+
+        text = (
+            '{\n"Source": "CVE FEED",\n'
+            '"Title": "CVE-2026-126924 - IBM AIX Incorrect Authorization",\n'
+            '"Content": "CVE ID :CVE-2026-126924\\nPublished : 3 Dec 2026\\n'
+            'Description : IBM AIX could allow an authenticated attacker…",\n'
+            '"Detection Date": "03 Dec 2026",\n"Type": "Vulnerability"\n}'
+        )
+        title, summary = _split_title(text)
+
+        self.assertEqual(title, "CVE-2026-126924 - IBM AIX Incorrect Authorization")
+        self.assertTrue(summary.startswith("CVE ID :CVE-2026-126924"))
+        self.assertNotIn('"Source"', summary)
+
 
 if __name__ == "__main__":
     unittest.main()

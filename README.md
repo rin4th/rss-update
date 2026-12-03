@@ -83,6 +83,8 @@ DATABASE_PATH=data/rss_bot.db
 | `AI_LANGUAGE` | Language for the generated summaries |
 | `AI_TIMEOUT_SECONDS` | Per-request timeout for the model call |
 | `MAX_DIGEST_ITEMS` | Maximum items kept in the daily digest after ranking (default 12) |
+| `MIN_CVE_ITEMS` | Minimum CVEs in the digest; missing ones are promoted from the queue (default 3, `0` disables) |
+| `CVE_MIN_SCORE` | CVSS floor for promoted CVEs (default 7.0) |
 | `SEND_EMPTY_DIGEST` | `true` sends a "no new items" message on quiet days |
 | `FIRST_RUN_MAX_ITEMS` | Items queued on a source's first fetch (default 10, `0` = all) |
 | `TELEGRAM_FETCH_INTERVAL_MINUTES` | How often Telegram channels are fetched in the background (default 120) |
@@ -179,6 +181,7 @@ Curation details:
 
 - The briefing accepts exactly two kinds of items: `news` (breaches, ransomware, data leaks, malware campaigns, active exploitation, attacks, regulatory actions with security impact) and `cve` (a published CVE id with severity and affected software). Everything else is dropped: personal blogs, opinion, tool and product releases, research without a real case, funding, events, platform/API changelogs and low-severity CVEs without exploitation.
 - Every kept item is labelled `News` or `CVE` next to its source. A `cve` item is only accepted if the source text actually contains a CVE identifier, so the model cannot invent one.
+- The digest always carries at least `MIN_CVE_ITEMS` CVEs with CVSS ≥ `CVE_MIN_SCORE`. If the model ranked fewer, the highest-scoring ones still in the queue are appended with an excerpt of the source text as their summary — the ranking cannot bury a critical CVE.
 - Because the call sees every source at once, the same story reported by three sources appears once, taken from the version with the most detail.
 - A feed's `prompt` is appended to that policy, so `/set_prompt 2 skip anything about crypto` narrows one source without touching the others.
 - `critical` and `high` items get a 🔴/🟠 marker in front of the title; the list is already ordered by importance.

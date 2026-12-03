@@ -16,10 +16,16 @@ MAX_ITEMS_PER_CALL = 120
 MAX_ITEMS_IN_DIGEST = 12
 MAX_INPUT_SUMMARY = 400
 MAX_OUTPUT_SUMMARY = 600
+MIN_CVE_ITEMS = 3
+CVE_MIN_SCORE = 7.0
 IMPORTANCE_LEVELS = {"critical", "high", "normal"}
 ITEM_KINDS = {"news", "cve"}
 
 CVE_ID = re.compile(r"\bCVE-\d{4}-\d{4,}\b", re.IGNORECASE)
+_CVSS_PATTERNS = (
+    re.compile(r"cvss[^0-9]{0,20}(\d{1,2}(?:\.\d)?)", re.IGNORECASE),
+    re.compile(r"severity[^0-9]{0,15}(\d{1,2}(?:\.\d)?)", re.IGNORECASE),
+)
 
 SYSTEM_PROMPT = (
     "You are the editor of a daily security briefing for an experienced "
@@ -38,7 +44,9 @@ SYSTEM_PROMPT = (
     "business news, events, webinars, podcasts, listicles, and low-severity "
     "CVEs without exploitation.\n\n"
     "A news item must report something that happened. A cve item must contain a "
-    "CVE identifier; if you cannot see one, do not label it cve. Write each "
+    "CVE identifier; if you cannot see one, do not label it cve. Always keep the "
+    "highest-scoring published CVEs (CVSS 7.0 or above), up to min_cve_items of "
+    "them, even when other news feels more important. Write each "
     "summary as a self-contained description: never mention item numbers, ids, "
     "or other sources inside a summary.\n\n"
     "If several items cover the same story, keep only the most complete one and "
@@ -46,6 +54,92 @@ SYSTEM_PROMPT = (
     "exceed the max_items value. Never invent items or ids; only use ids that "
     "appear in the input. Return JSON only."
 )
+
+
+def cvss_score(row) -> Optional[float]:
+    """Extract the highest CVSS score mentioned in an item's text, if any."""
+    text = f'{row["title"]} {row["summary"]}'
+    best: Optional[float] = None
+    for pattern in _CVSS_PATTERNS:
+        for match in pattern.finditer(text):
+            try:
+                value = float(match.group(1))
+            except (TypeError, ValueError):
+                continue
+            if 0.0 <= value <= 10.0:
+                best = value if best is None else max(best, value)
+    return best
+
+
+def _promotion_summary(row, limit: int = 280) -> str:
+    """Build a readable summary for a CVE promoted without a model summary."""
+    text = " ".join(str(row["summary"] or "").split())
+    if not text:
+        text = " ".join(str(row["title"] or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" ,;:.-") + "\u2026"
+
+
+def ensure_cve_coverage(
+    curation: Curation,
+    rows: Sequence,
+    min_items: int,
+    min_score: float,
+) -> Curation:
+    """Top the digest up with high-scoring CVEs the model left out.
+
+    Args:
+        curation: Result from the model, modified in place.
+        rows: The same pending rows that were sent to the model.
+        min_items: Minimum number of CVE items the digest should carry.
+        min_score: Minimum CVSS score for a promoted CVE.
+
+    Returns:
+        The same curation, with promoted items appended at the end.
+    """
+    if min_items <= 0:
+        return curation
+
+    have = sum(1 for item in curation.items if item.kind == "cve")
+    need = min_items - have
+    if need <= 0:
+        return curation
+
+    already = {item.index for item in curation.items}
+    candidates: list[tuple[float, int, object]] = []
+    for position, row in enumerate(rows, 1):
+        if position in already:
+            continue
+        text = f'{row["title"]} {row["summary"]}'
+        if not CVE_ID.search(text):
+            continue
+        score = cvss_score(row)
+        if score is None or score < min_score:
+            continue
+        candidates.append((score, position, row))
+
+    candidates.sort(key=lambda candidate: (-candidate[0], candidate[1]))
+    promoted = 0
+    for score, position, row in candidates[:need]:
+        curation.items.append(
+            CuratedItem(
+                index=position,
+                summary=_promotion_summary(row),
+                importance="critical" if score >= 9.0 else "high",
+                kind="cve",
+            )
+        )
+        promoted += 1
+
+    if promoted:
+        logger.info(
+            "Promoted %d high-scoring CVE(s) the model left out", promoted
+        )
+    return curation
 
 
 @dataclass
@@ -136,6 +230,8 @@ class Curator:
         timeout: float = 90.0,
         max_items: int = MAX_ITEMS_PER_CALL,
         max_digest_items: int = MAX_ITEMS_IN_DIGEST,
+        min_cve_items: int = MIN_CVE_ITEMS,
+        cve_min_score: float = CVE_MIN_SCORE,
     ) -> None:
         """Initialize the curator.
 
@@ -147,6 +243,8 @@ class Curator:
             timeout: Per-request timeout in seconds.
             max_items: Maximum items sent in one call.
             max_digest_items: Maximum items kept in the final digest.
+            min_cve_items: Minimum CVE items the digest must contain.
+            cve_min_score: Minimum CVSS score for a promoted CVE.
         """
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -155,6 +253,8 @@ class Curator:
         self.timeout = timeout
         self.max_items = max(1, max_items)
         self.max_digest_items = max(1, max_digest_items)
+        self.min_cve_items = max(0, min_cve_items)
+        self.cve_min_score = cve_min_score
 
     async def curate(self, rows: Sequence) -> Optional[Curation]:
         """Ask the model what to keep across every source, ranked.
@@ -177,7 +277,12 @@ class Curator:
                 body = await self._post(payload)
                 curation = self._parse(body, selected)
                 if curation is not None:
-                    return curation
+                    return ensure_cve_coverage(
+                        curation,
+                        selected,
+                        self.min_cve_items,
+                        self.cve_min_score,
+                    )
             except Exception as exc:  # network, HTTP status, decoding
                 logger.warning("Curation attempt %d failed: %s", attempt, exc)
         logger.error("Curation unavailable; falling back to plain digest")
@@ -206,6 +311,8 @@ class Curator:
         user = {
             "language": self.language,
             "max_items": self.max_digest_items,
+            "min_cve_items": self.min_cve_items,
+            "cve_min_score": self.cve_min_score,
             "sources": list(sources.values()),
             "items": items,
             "output_format": {

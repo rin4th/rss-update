@@ -6,7 +6,14 @@ import asyncio
 import json
 import unittest
 
-from curator import Curator, Curation, extract_content
+from curator import (
+    Curator,
+    Curation,
+    CuratedItem,
+    cvss_score,
+    ensure_cve_coverage,
+    extract_content,
+)
 
 PLAIN_BODY = json.dumps(
     {
@@ -239,6 +246,80 @@ class CurateTests(unittest.TestCase):
             FakeCurator(body_for('{"intro": "", "items": []}')).curate([row(1)])
         )
         self.assertIsInstance(result, Curation)
+
+
+class CveCoverageTests(unittest.TestCase):
+    def test_cvss_score_extraction(self) -> None:
+        self.assertEqual(cvss_score(row(1, summary="CVSS score: 9.9")), 9.9)
+        self.assertEqual(cvss_score(row(1, summary="Severity: 7.1 | HIGH")), 7.1)
+        self.assertEqual(cvss_score(row(1, summary="Severity: 0.0 | NA")), 0.0)
+        self.assertEqual(cvss_score(row(1, summary="CVSS 10.0")), 10.0)
+        self.assertIsNone(cvss_score(row(1, summary="no score here")))
+
+    def test_promotes_highest_scoring_cves_first(self) -> None:
+        rows = [
+            row(1, title="CVE-2026-1111", summary="CVSS 8.1 high"),
+            row(2, title="CVE-2026-2222", summary="CVSS 9.8 critical"),
+            row(3, title="CVE-2026-3333", summary="CVSS 7.5 high"),
+        ]
+        curation = Curation(intro="", items=[])
+        result = ensure_cve_coverage(curation, rows, min_items=2, min_score=7.0)
+
+        self.assertEqual([item.index for item in result.items], [2, 1])
+        self.assertEqual(
+            [(item.kind, item.importance) for item in result.items],
+            [("cve", "critical"), ("cve", "high")],
+        )
+        self.assertTrue(result.items[0].summary.startswith("CVSS 9.8"))
+
+    def test_no_promotion_when_enough_cves_already(self) -> None:
+        rows = [row(1, title="CVE-2026-1111", summary="CVSS 9.8")]
+        curation = Curation(
+            intro="", items=[CuratedItem(1, "already there", "critical", "cve")]
+        )
+        result = ensure_cve_coverage(curation, rows, min_items=1, min_score=7.0)
+        self.assertEqual(len(result.items), 1)
+
+    def test_skips_already_selected_and_low_scores(self) -> None:
+        rows = [
+            row(1, title="CVE-2026-1111", summary="CVSS 6.5 medium"),
+            row(2, title="CVE-2026-2222", summary="CVSS 9.1 critical"),
+        ]
+        curation = Curation(
+            intro="", items=[CuratedItem(2, "kept", "critical", "cve")]
+        )
+        result = ensure_cve_coverage(curation, rows, min_items=3, min_score=7.0)
+        self.assertEqual(len(result.items), 1)
+
+    def test_requires_cve_id_in_text(self) -> None:
+        rows = [row(1, title="Some flaw", summary="CVSS 9.9 but no identifier")]
+        result = ensure_cve_coverage(
+            Curation(intro="", items=[]), rows, min_items=1, min_score=7.0
+        )
+        self.assertEqual(result.items, [])
+
+    def test_curate_promotes_cves_the_model_dropped(self) -> None:
+        content = json.dumps(
+            {
+                "intro": "",
+                "items": [{"id": 1, "kind": "news", "summary": "A breach."}],
+            }
+        )
+        rows = [
+            row(1, title="Big breach", summary="Attackers stole data."),
+            row(2, title="CVE-2026-1111 - RCE", summary="CVSS 9.8 critical"),
+            row(3, title="CVE-2026-2222 - LFI", summary="CVSS 8.2 high"),
+        ]
+        result = asyncio.run(
+            FakeCurator(body_for(content), min_cve_items=2, cve_min_score=7.0).curate(
+                rows
+            )
+        )
+        assert result is not None
+        self.assertEqual([item.index for item in result.items], [1, 2, 3])
+        self.assertEqual(
+            [item.kind for item in result.items], ["news", "cve", "cve"]
+        )
 
 
 if __name__ == "__main__":

@@ -74,6 +74,8 @@ def load_config() -> dict:
     ai_language = os.getenv("AI_LANGUAGE", "English")
     ai_timeout_raw = os.getenv("AI_TIMEOUT_SECONDS", "60")
     max_digest_raw = os.getenv("MAX_DIGEST_ITEMS", "12")
+    min_cve_raw = os.getenv("MIN_CVE_ITEMS", "3")
+    cve_score_raw = os.getenv("CVE_MIN_SCORE", "7.0")
     channel_interval_raw = os.getenv("TELEGRAM_FETCH_INTERVAL_MINUTES", "120")
     channel_check_raw = os.getenv("TELEGRAM_CHECK_MINUTES", "15")
     tg_api_id_raw = os.getenv("TELEGRAM_API_ID", "")
@@ -124,6 +126,16 @@ def load_config() -> dict:
         sys.exit(1)
     if max_digest_items < 1:
         logger.error("MAX_DIGEST_ITEMS must be at least 1")
+        sys.exit(1)
+
+    try:
+        min_cve_items = int(min_cve_raw)
+        cve_min_score = float(cve_score_raw)
+    except ValueError:
+        logger.error("MIN_CVE_ITEMS must be an integer and CVE_MIN_SCORE a number")
+        sys.exit(1)
+    if min_cve_items < 0 or not 0.0 <= cve_min_score <= 10.0:
+        logger.error("MIN_CVE_ITEMS >= 0 and 0 <= CVE_MIN_SCORE <= 10 required")
         sys.exit(1)
 
     try:
@@ -180,6 +192,8 @@ def load_config() -> dict:
             "language": ai_language,
             "timeout": ai_timeout,
             "max_digest_items": max_digest_items,
+            "min_cve_items": min_cve_items,
+            "cve_min_score": cve_min_score,
         },
         "channel_interval": channel_interval,
         "channel_check": channel_check,
@@ -241,6 +255,8 @@ async def run() -> None:
             language=ai["language"],
             timeout=ai["timeout"],
             max_digest_items=ai["max_digest_items"],
+            min_cve_items=ai["min_cve_items"],
+            cve_min_score=ai["cve_min_score"],
         )
         logger.info("AI curation enabled (model=%s)", ai["model"])
     else:

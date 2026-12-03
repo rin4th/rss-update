@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -19,6 +20,20 @@ MAX_SUMMARY_CHARS = 1000
 
 _LEADING_JUNK = re.compile(r"^[^0-9A-Za-z]+")
 _TRAILING_JUNK = re.compile(r"[^0-9A-Za-z]+$")
+_JSON_TITLE = re.compile(r'"Title"\s*:\s*"((?:[^"\\]|\\.)*)"', re.S)
+_JSON_CONTENT = re.compile(r'"Content"\s*:\s*"((?:[^"\\]|\\.)*)"', re.S)
+
+
+def _json_field(pattern: re.Pattern, text: str) -> str:
+    """Return a decoded string field from a JSON-ish post body."""
+    match = pattern.search(text)
+    if not match:
+        return ""
+    raw = match.group(1)
+    try:
+        return json.loads(f'"{raw}"')
+    except ValueError:
+        return raw
 
 
 @dataclass
@@ -55,7 +70,23 @@ def _format_date(value: str) -> str:
 
 
 def _split_title(text: str) -> tuple[str, str]:
-    """Derive a headline from a post: first line, with the rest as summary."""
+    """Derive a headline from a post and keep the body as the summary.
+
+    Some channels post JSON envelopes (CVE feeds do); for those the ``Title``
+    and ``Content`` fields are used instead of the first line, which would
+    otherwise be just a brace.
+    """
+    stripped = text.strip()
+    if '"Title"' in stripped:
+        json_title = _json_field(_JSON_TITLE, stripped)
+        if json_title:
+            body = _json_field(_JSON_CONTENT, stripped) or stripped
+            title = _LEADING_JUNK.sub("", json_title)
+            title = _TRAILING_JUNK.sub("", title).strip()
+            if len(title) > MAX_TITLE_CHARS:
+                title = title[:MAX_TITLE_CHARS].rsplit(" ", 1)[0] + "\u2026"
+            return title, " ".join(body.split())[:MAX_SUMMARY_CHARS]
+
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return "", ""
