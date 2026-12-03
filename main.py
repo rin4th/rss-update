@@ -238,6 +238,12 @@ async def run() -> None:
         logger.warning(
             "A Telegram session is present but TELEGRAM_API_ID/HASH are missing"
         )
+    else:
+        logger.info(
+            "No Telegram user session at %s; channel sources use the public "
+            "preview (last ~20 posts)",
+            tg["session_file"],
+        )
 
     collector = FeedCollector(
         db=db,

@@ -50,9 +50,17 @@ async def login(api_id: int, api_hash: str, out_path: Path) -> None:
     out_path.write_text(session_string, encoding="utf-8")
     out_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
 
+    resolved = out_path.resolve()
     name = getattr(me, "username", None) or getattr(me, "first_name", "")
     print(f"Logged in as {name}.")
-    print(f"Session written to {out_path} (mode 600).")
+    print(f"Session written to {resolved} (mode 600).")
+    if str(resolved).startswith("/app/"):
+        print(
+            "This is the container's data volume, not your repo checkout.\n"
+            "Check it with: docker compose exec rss-bot ls -l /app/data\n"
+            "Keep it there by running login through compose:\n"
+            "  docker compose run --rm rss-bot python login.py"
+        )
     print(
         "Set TELEGRAM_SESSION_FILE to this path, or copy the string into "
         "TELEGRAM_SESSION."

@@ -137,7 +137,7 @@ There are two ways to read a channel:
    docker compose run --rm rss-bot python login.py
    ```
    or `python login.py` in a virtualenv.
-3. It writes `data/telegram_session.txt` with mode 600. Alternatively copy the string into `TELEGRAM_SESSION`.
+3. It writes `data/telegram_session.txt` with mode 600. Inside Docker that path is the `rss-data` volume, not a folder in your repo — verify with `docker compose exec rss-bot ls -l /app/data`. Run the login through `docker compose run` so the file lands on that volume; a bare `docker run --rm` throws it away with the container.
 4. Set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` in `.env` and restart.
 5. `/add_channel @name` now stores the source as `telegram_user`.
 
