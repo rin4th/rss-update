@@ -88,6 +88,24 @@ class ParserTests(unittest.TestCase):
         _, posts = parse_channel_html(html, "c")
         self.assertEqual(posts, [])
 
+    def test_content_only_json_envelope_uses_content_as_title(self) -> None:
+        from telegram_source import _split_title
+
+        text = (
+            '{\n"Source": "ransomware[.]live",\n'
+            '"Content": "\U0001f4a5 Qilin has just published a new victim : Tebrax",\n'
+            '"Detection Date": "03 Dec 2026",\n"Type": "ransomware"\n}'
+        )
+        title, summary = _split_title(text)
+
+        self.assertEqual(title, "Qilin has just published a new victim : Tebrax")
+        self.assertIn("Qilin has just published", summary)
+
+    def test_junk_first_line_is_not_used_as_title(self) -> None:
+        from telegram_source import _split_title
+
+        self.assertNotEqual(_split_title("{\n\"a\": 1}")[0], "{")
+
     def test_json_envelope_post_uses_title_field(self) -> None:
         from telegram_source import _split_title
 

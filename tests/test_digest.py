@@ -146,6 +146,15 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("Example Feed \u00b7 CVE", text)
         self.assertNotIn("\u00b7 News", text)
 
+    def test_ai_title_replaces_placeholder(self) -> None:
+        curation = Curation(
+            intro="",
+            items=[CuratedItem(1, "AI one.", "normal", "news", "AI headline")],
+        )
+        text = build_curated_pages(curation, [make_row(0, title="{")], 320)[0]
+        self.assertIn("AI headline", text)
+        self.assertNotIn("1. <b>{", text)
+
 
 class DatabaseTests(TempDatabaseTestCase):
     def test_pending_queue_and_mark_notified(self) -> None:

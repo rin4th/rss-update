@@ -69,33 +69,46 @@ def _format_date(value: str) -> str:
     return time.strftime("%b %d, %Y", parsed.timetuple())
 
 
+def _clean_headline(text: str) -> str:
+    """Turn a raw line into a headline: strip leading emoji and trailing junk."""
+    line = str(text or "").strip().splitlines()[0] if str(text or "").strip() else ""
+    line = _LEADING_JUNK.sub("", line)
+    line = _TRAILING_JUNK.sub("", line).strip()
+    if len(line) > MAX_TITLE_CHARS:
+        line = line[:MAX_TITLE_CHARS].rsplit(" ", 1)[0] + "\u2026"
+    return line
+
+
 def _split_title(text: str) -> tuple[str, str]:
     """Derive a headline from a post and keep the body as the summary.
 
-    Some channels post JSON envelopes (CVE feeds do); for those the ``Title``
-    and ``Content`` fields are used instead of the first line, which would
-    otherwise be just a brace.
+    Telegram feeds often post JSON envelopes: CVE feeds carry ``Title`` and
+    ``Content``, leak-site monitors carry only ``Content``. Both are used before
+    falling back to the first line, which would otherwise be just a brace.
     """
     stripped = text.strip()
-    if '"Title"' in stripped:
+    if stripped.startswith("{") and '"' in stripped:
         json_title = _json_field(_JSON_TITLE, stripped)
-        if json_title:
-            body = _json_field(_JSON_CONTENT, stripped) or stripped
-            title = _LEADING_JUNK.sub("", json_title)
-            title = _TRAILING_JUNK.sub("", title).strip()
-            if len(title) > MAX_TITLE_CHARS:
-                title = title[:MAX_TITLE_CHARS].rsplit(" ", 1)[0] + "\u2026"
-            return title, " ".join(body.split())[:MAX_SUMMARY_CHARS]
+        json_content = _json_field(_JSON_CONTENT, stripped)
+        candidate = json_title or json_content
+        if candidate:
+            title = _clean_headline(candidate)
+            if title:
+                body = json_content or stripped
+                return title, " ".join(body.split())[:MAX_SUMMARY_CHARS]
 
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return "", ""
-    title = _LEADING_JUNK.sub("", lines[0])
-    title = _TRAILING_JUNK.sub("", title).strip()
+    title = ""
+    for line in lines:
+        if '":' in line:  # JSON key/value noise, not a headline
+            continue
+        title = _clean_headline(line)
+        if title:
+            break
     if not title:
-        title = lines[0].strip()
-    if len(title) > MAX_TITLE_CHARS:
-        title = title[:MAX_TITLE_CHARS].rsplit(" ", 1)[0] + "\u2026"
+        return "", ""
     summary = " ".join(text.split())[:MAX_SUMMARY_CHARS]
     return title, summary
 

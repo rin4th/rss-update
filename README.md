@@ -227,7 +227,8 @@ Telegram channel limits:
 
 - With a user session, none of the preview limits apply: history is read through a cursor, so a channel can post hundreds of items and nothing is lost.
 - Without a session, only public channels with an open web preview (`t.me/s/<name>`) can be read, and only their last ~20 posts. A channel posting more than 20 items per `TELEGRAM_FETCH_INTERVAL_MINUTES` loses the overflow (CyberMonitum posts ~145/day, which already strains a 120-minute cadence).
-- Posts have no title, so the first line becomes the headline and the whole post is passed to the model as the summary.
+- Posts have no title, so the first line becomes the headline and the whole post is passed to the model as the summary. JSON envelopes are unwrapped first (`Title`, or `Content` when there is no title).
+- When there is still no usable title — leak-site posts that are pure JSON, for example — the item is flagged `title_missing` and the model writes a short factual headline for it. The source title is only replaced in that case.
 
 ## Database schema
 

@@ -143,7 +143,7 @@ def _format_curated_item(
     index: int, row, item: CuratedItem, summary_chars: int
 ) -> str:
     """Render one globally selected item with its source and priority marker."""
-    title = _shorten(row["title"] or "(no title)", MAX_TITLE_CHARS)
+    title = _shorten(item.title or row["title"] or "(no title)", MAX_TITLE_CHARS)
     link = (row["link"] or "").strip()
     published = _shorten(row["published"] or "", 40)
     source = _shorten(row["feed_title"] or "", 60)

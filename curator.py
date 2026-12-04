@@ -24,6 +24,8 @@ IMPORTANCE_LEVELS = {"critical", "high", "normal"}
 ITEM_KINDS = {"news", "cve"}
 
 CVE_ID = re.compile(r"\bCVE-\d{4}-\d{4,}\b", re.IGNORECASE)
+MAX_TITLE_CHARS = 200
+_PLACEHOLDER_TITLES = {"", "{", "}", "{}", "[]", "json"}
 _CVSS_PATTERNS = (
     re.compile(r"cvss[^0-9]{0,20}(\d{1,2}(?:\.\d)?)", re.IGNORECASE),
     re.compile(r"severity[^0-9]{0,15}(\d{1,2}(?:\.\d)?)", re.IGNORECASE),
@@ -53,7 +55,9 @@ SYSTEM_PROMPT = (
     "highest-scoring published CVEs (CVSS 7.0 or above), up to min_cve_items of "
     "them, even when other news feels more important. Write each "
     "summary as a self-contained description: never mention item numbers, ids, "
-    "or other sources inside a summary.\n\n"
+    "or other sources inside a summary. When an item has title_missing true, "
+    "write a short factual headline for it in the title field (max 12 words, no "
+    "emoji, no trailing ellipsis); otherwise leave title empty.\n\n"
     "If several items cover the same story, keep only the most complete one and "
     "drop the rest. Order the kept items from most to least important, and never "
     "exceed the max_items value. Never invent items or ids; only use ids that "
@@ -147,6 +151,12 @@ def ensure_cve_coverage(
     return curation
 
 
+def _is_placeholder(title) -> bool:
+    """Return True when a source title is unusable (empty or just a brace)."""
+    text = str(title or "").strip()
+    return text.lower() in _PLACEHOLDER_TITLES or text.startswith('{"')
+
+
 @dataclass
 class CuratedItem:
     """One selected item: 1-based position in the input list plus its summary."""
@@ -155,6 +165,7 @@ class CuratedItem:
     summary: str
     importance: str = "normal"
     kind: str = "news"
+    title: Optional[str] = None
 
 
 @dataclass
@@ -311,6 +322,7 @@ class Curator:
                     "id": position,
                     "source": source,
                     "title": str(row["title"] or ""),
+                    "title_missing": _is_placeholder(row["title"]),
                     "summary": str(row["summary"] or "")[:MAX_INPUT_SUMMARY],
                 }
             )
@@ -327,6 +339,7 @@ class Curator:
                 "items": [
                     {
                         "id": 1,
+                        "title": "headline when title_missing is true, else empty",
                         "kind": "news | cve",
                         "importance": "critical | high | normal",
                         "summary": "1-2 sentence factual summary",
@@ -418,6 +431,16 @@ class Curator:
             importance = str(entry.get("importance") or "normal").lower()
             if importance not in IMPORTANCE_LEVELS:
                 importance = "normal"
+
+            curated_title = None
+            raw_title = entry.get("title")
+            if (
+                isinstance(raw_title, str)
+                and raw_title.strip()
+                and _is_placeholder(rows[index - 1]["title"])
+            ):
+                curated_title = " ".join(raw_title.split())[:MAX_TITLE_CHARS]
+
             seen.add(index)
             curated.append(
                 CuratedItem(
@@ -425,6 +448,7 @@ class Curator:
                     summary=" ".join(summary.split())[:MAX_OUTPUT_SUMMARY],
                     importance=importance,
                     kind=kind,
+                    title=curated_title,
                 )
             )
 

@@ -237,6 +237,32 @@ class CurateTests(unittest.TestCase):
         self.assertIn("kind", fields)
         self.assertIn("importance", fields)
 
+    def test_title_is_requested_only_for_placeholder_sources(self) -> None:
+        content = json.dumps(
+            {
+                "intro": "",
+                "items": [
+                    {"id": 1, "title": "AI headline one", "summary": "s1"},
+                    {"id": 2, "title": "AI headline two", "summary": "s2"},
+                ],
+            }
+        )
+        rows = [row(1, title="{"), row(2, title="Real title")]
+        result = asyncio.run(FakeCurator(body_for(content)).curate(rows))
+
+        assert result is not None
+        self.assertEqual(result.items[0].title, "AI headline one")
+        self.assertIsNone(result.items[1].title)
+
+    def test_payload_marks_missing_titles(self) -> None:
+        curator = FakeCurator(body_for('{"intro": "", "items": []}'))
+        asyncio.run(
+            curator.curate([row(1, title="{"), row(2, title="Real title")])
+        )
+        user = json.loads(curator.last_payload["messages"][1]["content"])
+        self.assertTrue(user["items"][0]["title_missing"])
+        self.assertFalse(user["items"][1]["title_missing"])
+
     def test_empty_rows_skip_the_call(self) -> None:
         curator = FakeCurator(body_for('{"items": []}'))
         self.assertIsNone(asyncio.run(curator.curate([])))
