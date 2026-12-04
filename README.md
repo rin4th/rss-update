@@ -74,6 +74,7 @@ DATABASE_PATH=data/rss_bot.db
 | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather |
 | `TELEGRAM_ADMIN_ID` | Numeric Telegram user id allowed to issue commands and receive digests |
+| `TELEGRAM_CHAT_ID` | Chat that receives the daily digest (group/topic id). Defaults to the admin's private chat |
 | `DAILY_DIGEST_TIME` | Local time the bot fetches sources and sends the digest, 24-hour `HH:MM` |
 | `TIMEZONE` | IANA timezone used to interpret `DAILY_DIGEST_TIME` |
 | `SUMMARY_MAX_CHARS` | Maximum characters of summary per entry (default 320) |
@@ -159,10 +160,14 @@ All commands require that you are the configured `TELEGRAM_ADMIN_ID`.
 | `/remove_feed <FEED_ID>` | Remove a feed by id |
 | `/set_category <FEED_ID> <name>` | Set the category label for a feed |
 | `/set_prompt <FEED_ID> <text>` | Per-source instruction for the AI curator |
+| `/chatid` | Show this chat's id and where digests are delivered |
+| `/set_digest_chat [default]` | Deliver digests to the chat the command was sent in (or reset) |
 | `/digest_now` | Fetch sources and send the digest immediately |
 | `/status` | Pending item count, last digest date and next digest time |
 
 When you add a feed, the bot fetches and parses it before saving so invalid URLs are rejected immediately.
+
+Command replies are sent to the chat the command came from, but the daily digest goes to one target chat: `TELEGRAM_CHAT_ID`, or the admin's private chat when unset. Add the bot to a group, send `/set_digest_chat` there, and the digest moves to that group from the next run; `/set_digest_chat default` resets it.
 
 ### Categories
 

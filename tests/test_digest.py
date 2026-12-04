@@ -176,6 +176,17 @@ class DatabaseTests(TempDatabaseTestCase):
         self.db.set_meta("last_digest_date", "2026-02-22")
         self.assertEqual(self.db.get_meta("last_digest_date"), "2026-02-22")
 
+    def test_digest_chat_resolution(self) -> None:
+        from main import _resolve_digest_chat
+
+        self.assertEqual(_resolve_digest_chat(self.db, 42), 42)
+        self.db.set_meta("digest_chat_id", "-1001234567890")
+        self.assertEqual(_resolve_digest_chat(self.db, 42), -1001234567890)
+        self.db.set_meta("digest_chat_id", "")
+        self.assertEqual(_resolve_digest_chat(self.db, 42), 42)
+        self.db.set_meta("digest_chat_id", "not-a-number")
+        self.assertEqual(_resolve_digest_chat(self.db, 42), 42)
+
     def test_feed_profile_roundtrip(self) -> None:
         feed_id = self.add_feed()
         self.assertTrue(

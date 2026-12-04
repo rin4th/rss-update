@@ -41,6 +41,8 @@ HELP_MESSAGE = (
     "/remove_feed <FEED_ID> - Remove a feed by id\n"
     "/set_category <FEED_ID> <name> - Set a feed's category\n"
     "/set_prompt <FEED_ID> <text> - Instruction for the AI curator\n"
+    "/chatid - Show this chat id and where digests go\n"
+    "/set_digest_chat [default] - Deliver digests to this chat\n"
     "/digest_now - Fetch sources and send the digest immediately\n"
     "/status - Show pending items and the next digest time\n\n"
     "Categories (optional, calibrates the AI):\n"
@@ -350,6 +352,48 @@ async def cmd_set_prompt(
 
 
 @admin_only
+async def cmd_chatid(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle /chatid: show this chat and the digest target."""
+    message = update.message
+    chat = update.effective_chat
+    if message is None or chat is None:
+        return
+    target = context.application.bot_data.get("digest_chat_id")
+    await message.reply_text(
+        f"This chat id: {chat.id}\nDigest target: {target or 'admin chat'}"
+    )
+
+
+@admin_only
+async def cmd_set_digest_chat(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle /set_digest_chat: send daily digests to the current chat."""
+    message = update.message
+    chat = update.effective_chat
+    if message is None or chat is None:
+        return
+
+    db: Database = context.application.bot_data["db"]
+    args = context.args or []
+    if args and args[0].lower() in {"default", "reset"}:
+        db.set_meta("digest_chat_id", "")
+        context.application.bot_data["digest_chat_id"] = None
+        await message.reply_text(
+            "Digest delivery reset to TELEGRAM_CHAT_ID (or the admin chat)."
+        )
+        return
+
+    db.set_meta("digest_chat_id", str(chat.id))
+    context.application.bot_data["digest_chat_id"] = chat.id
+    await message.reply_text(
+        f"Digests will be delivered to this chat ({chat.id})."
+    )
+
+
+@admin_only
 async def cmd_digest_now(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
@@ -395,6 +439,7 @@ async def cmd_status(
         f"Feeds: {len(feeds)} active",
         f"Pending articles: {pending}",
         f"Last digest: {last}",
+        f"Digest chat: {context.application.bot_data.get('digest_chat_id') or 'admin chat'}",
     ]
     if scheduler is not None and scheduler.next_run is not None:
         lines.append(
@@ -446,6 +491,10 @@ def build_application(
     application.add_handler(CommandHandler("remove_feed", cmd_remove_feed))
     application.add_handler(CommandHandler("set_category", cmd_set_category))
     application.add_handler(CommandHandler("set_prompt", cmd_set_prompt))
+    application.add_handler(CommandHandler("chatid", cmd_chatid))
+    application.add_handler(
+        CommandHandler("set_digest_chat", cmd_set_digest_chat)
+    )
     application.add_handler(CommandHandler("digest_now", cmd_digest_now))
     application.add_handler(CommandHandler("status", cmd_status))
 

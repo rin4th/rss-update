@@ -61,6 +61,7 @@ def load_config() -> dict:
 
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     admin_raw = os.getenv("TELEGRAM_ADMIN_ID")
+    chat_raw = os.getenv("TELEGRAM_CHAT_ID", "")
     db_path = os.getenv("DATABASE_PATH", "data/rss_bot.db")
     digest_time_raw = os.getenv("DAILY_DIGEST_TIME", "07:00")
     tz_name = os.getenv("TIMEZONE", "Asia/Jakarta")
@@ -97,6 +98,14 @@ def load_config() -> dict:
     except ValueError:
         logger.error("TELEGRAM_ADMIN_ID must be an integer")
         sys.exit(1)
+
+    chat_id = admin_id
+    if chat_raw.strip():
+        try:
+            chat_id = int(chat_raw)
+        except ValueError:
+            logger.error("TELEGRAM_CHAT_ID must be an integer")
+            sys.exit(1)
 
     try:
         summary_chars = int(summary_raw)
@@ -178,6 +187,7 @@ def load_config() -> dict:
     return {
         "token": token,
         "admin_id": admin_id,
+        "chat_id": chat_id,
         "db_path": db_path,
         "digest_time": _parse_digest_time(digest_time_raw),
         "timezone": tz,
@@ -216,6 +226,17 @@ def _load_user_session(tg: dict) -> str:
     return ""
 
 
+def _resolve_digest_chat(db: Database, default: int) -> int:
+    """Return the chat id used for digests: stored override, else the default."""
+    stored = db.get_meta("digest_chat_id")
+    if stored:
+        try:
+            return int(stored)
+        except ValueError:
+            logger.warning("Ignoring invalid digest_chat_id in database: %r", stored)
+    return default
+
+
 async def run() -> None:
     """Start the Telegram bot, RSS collector and digest scheduler."""
     config = load_config()
@@ -226,7 +247,8 @@ async def run() -> None:
     )
 
     async def deliver(text: str) -> None:
-        await send_digest_message(application, config["admin_id"], text)
+        target = application.bot_data.get("digest_chat_id") or config["chat_id"]
+        await send_digest_message(application, int(target), text)
 
     tg = config["telegram"]
     session_string = _load_user_session(tg)
@@ -281,6 +303,12 @@ async def run() -> None:
     application.bot_data["scheduler"] = scheduler
     application.bot_data["telegram_interval_minutes"] = config["channel_interval"]
     application.bot_data["user_session"] = user_session
+    application.bot_data["digest_chat_id"] = _resolve_digest_chat(
+        db, config["chat_id"]
+    )
+    logger.info(
+        "Digest delivery chat: %s", application.bot_data["digest_chat_id"]
+    )
 
     await application.initialize()
     await application.start()
