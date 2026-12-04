@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+from datetime import timedelta
 from functools import wraps
 from typing import Awaitable, Callable
 
 from telegram import LinkPreviewOptions, Update
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -459,16 +460,33 @@ async def send_digest_message(
 ) -> None:
     """Send one formatted digest page with link previews disabled.
 
+    Splitting the digest into several messages can hit Telegram's per-chat
+    flood limit; a RetryAfter is slept off and retried once.
+
     Raises:
         TelegramError: if Telegram rejects the message.
     """
-    try:
+
+    async def _send() -> None:
         await application.bot.send_message(
             chat_id=chat_id,
             text=text,
             parse_mode=ParseMode.HTML,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
+
+    try:
+        await _send()
+    except RetryAfter as exc:
+        retry_after = getattr(exc, "retry_after", 5)
+        delay = (
+            retry_after.total_seconds()
+            if isinstance(retry_after, timedelta)
+            else float(retry_after)
+        )
+        logger.warning("Telegram flood wait %.0fs; retrying once", delay)
+        await asyncio.sleep(delay + 1)
+        await _send()
     except TelegramError:
         logger.exception("Failed to send digest to chat %d", chat_id)
         raise

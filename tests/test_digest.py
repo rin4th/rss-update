@@ -14,6 +14,7 @@ from database import Database
 from digest import (
     MESSAGE_LIMIT,
     DigestScheduler,
+    build_curated_messages,
     build_curated_pages,
     build_digest_pages,
     group_by_feed,
@@ -154,6 +155,27 @@ class FormattingTests(unittest.TestCase):
         text = build_curated_pages(curation, [make_row(0, title="{")], 320)[0]
         self.assertIn("AI headline", text)
         self.assertNotIn("1. <b>{", text)
+
+    def test_split_messages_overview_then_one_per_item(self) -> None:
+        curation = Curation(
+            intro="A longer overview paragraph.",
+            items=[
+                CuratedItem(1, "First summary.", "critical"),
+                CuratedItem(3, "Third summary.", "normal"),
+            ],
+        )
+        rows = [make_row(0), make_row(1), make_row(2)]
+        messages = build_curated_messages(curation, rows, 320)
+
+        self.assertEqual(len(messages), 3)
+        self.assertTrue(messages[0].startswith("🛡️ <b>Daily security digest</b>"))
+        self.assertIn("2 selected from 3", messages[0])
+        self.assertIn("<i>A longer overview paragraph.</i>", messages[0])
+        self.assertIn("1. ", messages[1])
+        self.assertIn("Article 0", messages[1])
+        self.assertIn("2. ", messages[2])
+        self.assertIn("Article 2", messages[2])
+        self.assertNotIn("Daily security digest", messages[1])
 
 
 class DatabaseTests(TempDatabaseTestCase):
@@ -396,9 +418,11 @@ class SchedulerTests(TempDatabaseTestCase):
         sources, articles_sent = asyncio.run(scheduler.send_digest())
 
         self.assertEqual((sources, articles_sent), (1, 1))
-        self.assertIn("AI summary two.", sent[0])
-        self.assertIn("Article 1", sent[0])
-        self.assertNotIn("Article 0", sent[0])
+        self.assertEqual(len(sent), 2)  # overview + one item
+        self.assertIn("1 selected from 2", sent[0])
+        self.assertIn("AI summary two.", sent[1])
+        self.assertIn("Article 1", sent[1])
+        self.assertNotIn("Article 0", sent[1])
         self.assertEqual(self.db.count_pending(), 0)
 
     def test_curation_failure_falls_back_to_plain_digest(self) -> None:

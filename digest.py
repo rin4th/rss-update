@@ -214,6 +214,43 @@ def build_curated_pages(
     return _paginate("\n".join(header_lines), blocks, message_limit)
 
 
+def build_curated_messages(
+    curation: Curation,
+    rows: Sequence,
+    summary_chars: int = DEFAULT_SUMMARY_CHARS,
+    intro_limit: int = 700,
+) -> list[str]:
+    """Render the digest as separate messages: overview first, then one per item.
+
+    Args:
+        curation: Items selected and ranked by the model.
+        rows: Pending article rows, in the order sent to the model.
+        summary_chars: Maximum characters of the AI summary per entry.
+        intro_limit: Maximum characters of the overview paragraph.
+
+    Returns:
+        One overview message followed by one message per selected item.
+    """
+    selected = {item.index: item for item in curation.items}
+    blocks: list[str] = []
+    for position, row in enumerate(rows, 1):
+        item = selected.get(position)
+        if item is None:
+            continue
+        blocks.append(_format_curated_item(len(blocks) + 1, row, item, summary_chars))
+
+    overview = [
+        "\U0001f6e1\ufe0f <b>Daily security digest</b>",
+        f"{len(blocks)} selected from {len(rows)} item(s)",
+    ]
+    if curation.intro:
+        overview.append(
+            f"<i>{html.escape(_shorten(curation.intro, intro_limit), quote=False)}</i>"
+        )
+
+    return ["\n".join(overview), *blocks]
+
+
 def group_by_feed(rows: Sequence) -> dict[int, list]:
     """Group pending article rows by feed id, preserving query order."""
     grouped: dict[int, list] = {}
@@ -235,6 +272,7 @@ class DigestScheduler:
         send_empty: bool = False,
         collect: Optional[CollectCallback] = None,
         curate: Optional[CurateCallback] = None,
+        split_messages: bool = True,
     ) -> None:
         """Initialize the scheduler.
 
@@ -247,6 +285,8 @@ class DigestScheduler:
             send_empty: Whether to send a digest for feeds with no new items.
             collect: Async callback that fetches all sources into the queue.
             curate: Async callback that selects and summarizes items per feed.
+            split_messages: Send an overview message plus one message per item
+                instead of a single combined digest.
         """
         self.db = db
         self.send = send
@@ -256,6 +296,7 @@ class DigestScheduler:
         self.send_empty = send_empty
         self.collect = collect
         self.curate = curate
+        self.split_messages = split_messages
         self.next_run: Optional[datetime] = None
         self._lock = asyncio.Lock()
 
@@ -398,9 +439,14 @@ class DigestScheduler:
                 return (0, 0)
 
             if curation is not None:
-                pages = build_curated_pages(
-                    curation, rows, self.summary_chars
-                )
+                if self.split_messages:
+                    pages = build_curated_messages(
+                        curation, rows, self.summary_chars
+                    )
+                else:
+                    pages = build_curated_pages(
+                        curation, rows, self.summary_chars
+                    )
                 sent_rows = [
                     rows[item.index - 1] for item in curation.items
                 ]

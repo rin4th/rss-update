@@ -85,6 +85,7 @@ DATABASE_PATH=data/rss_bot.db
 | `AI_LANGUAGE` | Language for the generated summaries |
 | `AI_TIMEOUT_SECONDS` | Per-request timeout for the model call |
 | `MAX_DIGEST_ITEMS` | Maximum items kept in the daily digest after ranking (default 12) |
+| `DIGEST_SPLIT` | `true` sends an overview message plus one message per item; `false` sends one combined digest |
 | `MIN_CVE_ITEMS` | Minimum CVEs in the digest; missing ones are promoted from the queue (default 3, `0` disables) |
 | `CVE_MIN_SCORE` | CVSS floor for promoted CVEs (default 7.0) |
 | `SEND_EMPTY_DIGEST` | `true` sends a "no new items" message on quiet days |
@@ -216,7 +217,7 @@ Curation details:
 
 Delivery details:
 
-- The digest is one message set: header, intro line, then the ranked items. Each entry shows the title as a link, the date and the source, and the AI summary.
+- The digest is sent as an overview message (header, "N selected from M", a 2–4 sentence intro) followed by one message per item, so each story can be read, forwarded or quoted on its own. Set `DIGEST_SPLIT=false` to get a single combined message instead.
 - Digests longer than Telegram's message limit are split into `(cont. i/n)` pages.
 - If a send fails, the entries stay queued and go out with the next digest.
 - The last digest date is stored in the `meta` table. If the bot was down at the scheduled time, it fetches and sends the missed digest as soon as it starts.

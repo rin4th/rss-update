@@ -335,7 +335,7 @@ class Curator:
             "sources": list(sources.values()),
             "items": items,
             "output_format": {
-                "intro": "one or two sentences on what matters most today",
+                "intro": "two to four sentences on what matters most today",
                 "items": [
                     {
                         "id": 1,
@@ -453,4 +453,4 @@ class Curator:
             )
 
         # Keep the model's ordering: it is the importance ranking.
-        return Curation(intro=" ".join(intro.split())[:400], items=curated)
+        return Curation(intro=" ".join(intro.split())[:800], items=curated)

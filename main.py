@@ -75,6 +75,7 @@ def load_config() -> dict:
     ai_language = os.getenv("AI_LANGUAGE", "English")
     ai_timeout_raw = os.getenv("AI_TIMEOUT_SECONDS", "60")
     max_digest_raw = os.getenv("MAX_DIGEST_ITEMS", "12")
+    split_raw = os.getenv("DIGEST_SPLIT", "true")
     min_cve_raw = os.getenv("MIN_CVE_ITEMS", "3")
     cve_score_raw = os.getenv("CVE_MIN_SCORE", "7.0")
     channel_interval_raw = os.getenv("TELEGRAM_FETCH_INTERVAL_MINUTES", "120")
@@ -193,6 +194,7 @@ def load_config() -> dict:
         "timezone": tz,
         "summary_chars": summary_chars,
         "send_empty": send_empty_raw.strip().lower() in {"1", "true", "yes", "on"},
+        "split_messages": split_raw.strip().lower() in {"1", "true", "yes", "on"},
         "first_run_max_items": first_run_max_items,
         "ai": {
             "enabled": ai_enabled,
@@ -299,6 +301,7 @@ async def run() -> None:
         send_empty=config["send_empty"],
         collect=collector.collect,
         curate=curator.curate if curator is not None else None,
+        split_messages=config["split_messages"],
     )
     application.bot_data["scheduler"] = scheduler
     application.bot_data["telegram_interval_minutes"] = config["channel_interval"]
