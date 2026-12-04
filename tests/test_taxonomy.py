@@ -36,5 +36,35 @@ class TaxonomyTests(unittest.TestCase):
             self.assertIn(name, HELP_MESSAGE)
 
 
+class CommandMenuTests(unittest.TestCase):
+    def test_menu_lists_every_command(self) -> None:
+        from telegram_bot import BOT_COMMANDS
+
+        names = {command.command for command in BOT_COMMANDS}
+        self.assertEqual(
+            names,
+            {
+                "start",
+                "help",
+                "add_feed",
+                "add_channel",
+                "list_feeds",
+                "remove_feed",
+                "set_category",
+                "set_prompt",
+                "chatid",
+                "set_digest_chat",
+                "digest_now",
+                "status",
+            },
+        )
+
+    def test_every_menu_command_is_in_help(self) -> None:
+        from telegram_bot import BOT_COMMANDS, HELP_MESSAGE
+
+        for command in BOT_COMMANDS:
+            self.assertIn(f"/{command.command}", HELP_MESSAGE)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,7 @@ from datetime import timedelta
 from functools import wraps
 from typing import Awaitable, Callable
 
-from telegram import LinkPreviewOptions, Update
+from telegram import BotCommand, LinkPreviewOptions, Update
 from telegram.constants import ParseMode
 from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
@@ -49,6 +49,22 @@ HELP_MESSAGE = (
     "Categories (optional, calibrates the AI):\n"
     + "\n".join(f"  {line}" for line in help_lines())
 )
+
+
+BOT_COMMANDS = [
+    BotCommand("start", "Welcome message"),
+    BotCommand("help", "List commands and categories"),
+    BotCommand("add_feed", "Add an RSS feed: /add_feed <url> [category]"),
+    BotCommand("add_channel", "Add a public Telegram channel"),
+    BotCommand("list_feeds", "List sources with their categories"),
+    BotCommand("remove_feed", "Remove a source by id"),
+    BotCommand("set_category", "Set a source category"),
+    BotCommand("set_prompt", "Per-source instruction for the AI"),
+    BotCommand("chatid", "Show this chat id and the digest target"),
+    BotCommand("set_digest_chat", "Deliver digests to this chat"),
+    BotCommand("digest_now", "Fetch sources and send the digest now"),
+    BotCommand("status", "Pending items and next digest time"),
+]
 
 
 def admin_only(

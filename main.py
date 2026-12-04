@@ -18,7 +18,7 @@ from database import Database
 from curator import Curator
 from digest import DEFAULT_SUMMARY_CHARS, DigestScheduler
 from rss_monitor import FeedCollector
-from telegram_bot import build_application, send_digest_message
+from telegram_bot import BOT_COMMANDS, build_application, send_digest_message
 from telegram_user import UserSession
 
 logger = logging.getLogger(__name__)
@@ -314,6 +314,11 @@ async def run() -> None:
     )
 
     await application.initialize()
+    try:
+        await application.bot.set_my_commands(BOT_COMMANDS)
+        logger.info("Registered %d commands in the Telegram menu", len(BOT_COMMANDS))
+    except Exception:
+        logger.exception("Could not register the command menu; /help still works")
     await application.start()
     if application.updater is not None:
         await application.updater.start_polling()
